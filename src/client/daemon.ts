@@ -16,6 +16,21 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
+import { CLEANUP_WAIT_MS, PING_WAIT_MS } from '../runtime/budget.js'
+
+/** daemon 调用失败的稳定标识：调用方与 JSON 消费方据此区分"任务超时 / 调用等待超时 / daemon 无响应"。 */
+export type DaemonCallErrorCode =
+  | 'CALL_TIMEOUT_ALIVE'
+  | 'CALL_TIMEOUT_RESTARTED'
+  | 'DAEMON_EXIT'
+  | 'SEND_FAILED'
+
+export class DaemonCallError extends Error {
+  constructor(message: string, readonly code: DaemonCallErrorCode, readonly cmd?: string) {
+    super(message)
+    this.name = 'DaemonCallError'
+  }
+}
 
 /** 帧元数据（像素默认不出 daemon；预览帧落盘后给路径）。 */
 export interface FrameMeta {
@@ -190,7 +205,7 @@ export function spawnDaemon(options: SpawnOptions = {}): DaemonClient {
       exited = true
       for (const [, p] of pending) {
         clearTimeout(p.timer)
-        p.reject(new Error('daemon 已退出 (code=' + code + ')，会话失效，请重新 connect'))
+        p.reject(new DaemonCallError('daemon 已退出 (code=' + code + ')，会话失效，请重新 connect', 'DAEMON_EXIT'))
       }
       pending.clear()
     })
@@ -263,7 +278,7 @@ export function spawnDaemon(options: SpawnOptions = {}): DaemonClient {
         pending.delete(id)
         /* 超时窗内任何回执都算活着（ping 排在大消息后面时，先到的回执同样是证据） */
         resolve(lastReplyAt > mark)
-      }, 3000)
+      }, PING_WAIT_MS)
       pending.set(id, { resolve: () => { clearTimeout(timer); resolve(true) }, reject: () => { clearTimeout(timer); resolve(lastReplyAt > mark) }, timer })
       try {
         c.stdin!.write(JSON.stringify({ id, cmd: 'ping' }) + '\n')
@@ -287,13 +302,15 @@ export function spawnDaemon(options: SpawnOptions = {}): DaemonClient {
          * （调用方侧的超时，比如 reco 例数多算得慢）；ping 也没应答才按卡死硬杀。 */
         void probeAlive().then((alive) => {
           if (alive) {
-            reject(new Error('daemon 调用超时：' + cmd + '（' + timeoutMs +
-              'ms 无应答，daemon 仍可应答、进程保留——只是这条调用超了；在跑的任务未受影响，会话无需重连）'))
+            reject(new DaemonCallError('daemon 调用超时：' + cmd + '（' + timeoutMs +
+              'ms 无应答，daemon 仍可应答、进程保留——只是这条调用超了；在跑的任务未受影响，会话无需重连）',
+              'CALL_TIMEOUT_ALIVE', cmd))
           } else {
             /* 卡死自愈：事件循环死了（maa-node 的 wait() 可能同步阻塞），硬杀，下次调用自动重生 */
             kill()
-            reject(new Error('daemon 调用超时：' + cmd + '（' + timeoutMs +
-              'ms 无应答，且 ping 探活失败，已重启 daemon，会话需重新 connect）'))
+            reject(new DaemonCallError('daemon 调用超时：' + cmd + '（' + timeoutMs +
+              'ms 无应答，且 ping 探活失败，已重启 daemon，会话需重新 connect）',
+              'CALL_TIMEOUT_RESTARTED', cmd))
           }
         })
       }, timeoutMs)
@@ -305,7 +322,7 @@ export function spawnDaemon(options: SpawnOptions = {}): DaemonClient {
          * 别把 ERR_STREAM_DESTROYED 直接甩给调用方。 */
         clearTimeout(timer)
         pending.delete(id)
-        reject(new Error('daemon 请求发送失败（' + cmd + '）：' + message(e)))
+        reject(new DaemonCallError('daemon 请求发送失败（' + cmd + '）：' + message(e), 'SEND_FAILED', cmd))
       }
     })
 
@@ -328,7 +345,7 @@ export function spawnDaemon(options: SpawnOptions = {}): DaemonClient {
       if (!child) return
       try { child.stdin!.write(JSON.stringify({ id: -1, cmd: 'shutdown' }) + '\n') } catch { /* ignore */ }
       const dying = child
-      setTimeout(() => { try { dying.kill() } catch { /* ignore */ } }, 1500).unref()
+      setTimeout(() => { try { dying.kill() } catch { /* ignore */ } }, CLEANUP_WAIT_MS).unref()
     },
   }
 }

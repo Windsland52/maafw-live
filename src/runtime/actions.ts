@@ -14,6 +14,7 @@ import {
 } from '../interface/index.js'
 import { spawnDaemon, type DaemonClient, type SpawnOptions } from '../client/daemon.js'
 import { buildAgentEnv } from './pi-env.js'
+import { normalizeTaskTimeoutMs, recoChildBudgetForParent, recoCallWaitMs, runCallWaitMs } from './budget.js'
 
 /** 设备会话的连接参数（手动路径）。kind/target 之外全部来自 maafw 的控制器能力。
  * playcover/macos 仅 macOS、linux 仅 Linux；device_list 只枚举 adb/win32，
@@ -169,12 +170,13 @@ export const l0Status = (c: DaemonClient) => c.call<Record<string, unknown>>('l0
 export const kfPromote = (c: DaemonClient, args: { seq?: number; latest?: boolean; note?: string }) =>
   c.call<Record<string, unknown>>('kf_promote', args, 30000)
 
-export function run(c: DaemonClient, args: Record<string, unknown>, timeoutMs = 30000) {
-  /* timeoutMs=0 = 不自动停（停止权交调用方）：客户端调用超时放到 24h 档。
-   * 不用 Infinity——Node 的 setTimeout 上限 2^31-1，超限会立即触发，反而误杀。 */
-  const t = Number(timeoutMs)
-  const budget = t === 0 ? 86400000 : Math.min(86400000, Math.max(500, t || 30000))
-  return c.call<Record<string, unknown>>('run', { ...args, timeoutMs: t === 0 ? 0 : budget }, budget + 15000)
+export function run(c: DaemonClient, args: Record<string, unknown>, taskTimeoutMs = 30000) {
+  /* 任务时限与调用等待时限分开算：`taskTimeoutMs` 原样交给 daemon（0 = 不自动停），
+   * 客户端只按任务时限 + 准备/收尾余量决定等多久。不用 Infinity——Node 的 setTimeout
+   * 上限 2^31-1，超限会立即触发，反而误杀。 */
+  const t = normalizeTaskTimeoutMs(taskTimeoutMs)
+  const wireTask = t === 0 ? 0 : Math.max(500, t)
+  return c.call<Record<string, unknown>>('run', { ...args, timeoutMs: wireTask }, runCallWaitMs(t))
 }
 
 export const input = (c: DaemonClient, payload: Record<string, unknown>, timeoutMs = 20000) =>
@@ -185,10 +187,44 @@ export const screencapProbe = (c: DaemonClient, intervalMs = 3000, occluded?: bo
   c.call<Record<string, unknown>>('screencap_probe',
     { intervalMs, ...(occluded !== undefined ? { occluded } : {}) }, intervalMs + 15000)
 
-/** 识别单测。`timeoutMs` 供**多候选**调用方放宽（候选逐例串行，耗时随候选数线性增长：
- * daemon 侧的子进程预算也跟着用例数放宽，见 framed.mjs 的 recoChildBudget）。 */
-export const recoTest = (c: DaemonClient, args: Record<string, unknown>, timeoutMs = 90000) =>
-  c.call<Record<string, unknown>>('reco_test', args, timeoutMs)
+/** 识别单测调用参数：`parentRemainingMs` 是父层剩余预算（多候选/嵌套调用用），
+ * `cases` 缺省从 candidates/sweep 推导；`timeoutMs` 是显式覆盖（调用方明确知道自己要等多久）。
+ * 第三个参数也接受旧的裸数字 `timeoutMs`（兼容既有一行调用）。 */
+export interface RecoTestOptions {
+  timeoutMs?: number
+  parentRemainingMs?: number
+  cases?: number
+}
+
+/** 从 reco_test 参数推导用例数：candidates 逐例、sweep 按区间、其它单例。 */
+export function countRecoCases(args: Record<string, unknown>): number {
+  const candidates = args.candidates
+  if (Array.isArray(candidates) && candidates.length) return candidates.length
+  const sweep = args.sweep as { min?: unknown; max?: unknown; step?: unknown } | undefined
+  if (sweep && typeof sweep === 'object' && Number.isFinite(Number(sweep.min)) && Number.isFinite(Number(sweep.max))) {
+    const min = Number(sweep.min)
+    const max = Number(sweep.max)
+    const rawStep = Number(sweep.step)
+    const step = Number.isFinite(rawStep) && rawStep !== 0 ? rawStep : 1
+    if ((step > 0 && min <= max) || (step < 0 && min >= max)) {
+      return Math.max(1, Math.floor((max - min) / step + 1e-9) + 1)
+    }
+  }
+  return 1
+}
+
+/** 识别单测。预算按用例数推导；daemon 侧子进程预算取 `budgetMs` 与自身上限的较小值。 */
+export const recoTest = (c: DaemonClient, args: Record<string, unknown>, third: RecoTestOptions | number = {}) => {
+  const options: RecoTestOptions = typeof third === 'number' ? { timeoutMs: third } : third
+  const cases = options.cases ?? countRecoCases(args)
+  const childBudget = recoChildBudgetForParent(cases, options.parentRemainingMs)
+  if (childBudget <= 0) {
+    throw new Error('父层剩余预算不足：reco 子进程拒绝启动（剩余 ' +
+      String(options.parentRemainingMs) + 'ms，至少需要 5s 回执余量）')
+  }
+  const waitMs = options.timeoutMs ?? recoCallWaitMs(cases, options.parentRemainingMs)
+  return c.call<Record<string, unknown>>('reco_test', { ...args, budgetMs: childBudget }, waitMs)
+}
 
 /* ─────────────────────── 项目（interface.json）驱动 ─────────────────────── */
 

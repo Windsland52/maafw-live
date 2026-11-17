@@ -9,6 +9,7 @@
  * 单次采样退化为 P50=P95=该值，与历史单次行为逐字段一致。
  */
 import { EXIT, fail, type Command, type CommandResult } from '../protocol.js'
+import { parseTaskTimeoutMs } from '../runtime/budget.js'
 import { computePipelineOverride, appendOverride } from '../interface/index.js'
 import { buildAgentEnv } from '../runtime/pi-env.js'
 import { parseOptionArgs } from '../option-args.js'
@@ -142,8 +143,8 @@ export const timingCommand: Command = {
     if (!o.project && !resourceDir) {
       return fail('BAD_ARGUMENTS', '要么给 --project <dir>，要么给 --resource-dir <dir>', undefined, EXIT.USAGE)
     }
-    const timeoutMs = typeof ctx.values.timeout === 'string' ? Number(ctx.values.timeout) : 120000
-    if (!Number.isFinite(timeoutMs)) return fail('BAD_ARGUMENTS', '--timeout 必须是毫秒数', undefined, EXIT.USAGE)
+    const timeoutMs = parseTaskTimeoutMs(typeof ctx.values.timeout === 'string' ? ctx.values.timeout : undefined, 120000)
+    if (timeoutMs === null) return fail('BAD_ARGUMENTS', '--timeout 必须是有限非负毫秒数（NaN / 负值 / 溢出都拒绝）', undefined, EXIT.USAGE)
     const runs = typeof ctx.values.runs === 'string' ? Number(ctx.values.runs) : 1
     if (!Number.isInteger(runs) || runs < 1 || runs > 10) {
       return fail('BAD_ARGUMENTS', '--runs 需为 1-10 的整数（真机动作采样，别当压测跑）', undefined, EXIT.USAGE)

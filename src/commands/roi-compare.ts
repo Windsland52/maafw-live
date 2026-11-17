@@ -223,13 +223,13 @@ export const roiCompareCommand: Command = {
     try {
       return await withDaemon(ctx, async (c) => {
         const t0 = Date.now()
-        /* 客户端预算必须比 daemon 侧那笔更宽（daemon：max(90s, 5s×例)，spawnRecoChild 再封顶 120s）
-         * ——反过来的话，还在正常跑的子进程会先被客户端判成超时，看起来像"识别失败"。 */
+        /* 客户端预算由共享预算模块按用例数推导，必须覆盖 daemon 侧子进程预算与资源准备；
+         * 不再手抄一份 max(90s, 5s×例)（两处常数会漂）。 */
         const r = await recoTest(c, {
           resourceDir, type, image,
           param: { template: target },
           candidates: sent.map((x) => x.roi),
-        }, Math.max(90000, sent.length * 5000) + 20000)
+        }, { cases: sent.length })
         const elapsedMs = Date.now() - t0
         const results = (r.results as Array<{ ok?: unknown; detail?: unknown }> | undefined) ?? []
         const meta = r.meta as { w?: unknown; h?: unknown } | undefined

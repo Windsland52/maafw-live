@@ -113,7 +113,7 @@ export const roiCheckCommand: Command = {
           resourceDir, type, image,
           param: { template: target },
           candidates: sent.map((x) => x.roi),
-        }, Math.max(90000, sent.length * 5000) + 20000)
+        }, { cases: sent.length })
         const elapsedMs = Date.now() - t0
         const results = (r.results as Array<{ ok?: unknown; detail?: unknown }> | undefined) ?? []
         const meta = r.meta as { w?: unknown; h?: unknown } | undefined

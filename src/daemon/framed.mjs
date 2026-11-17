@@ -1915,9 +1915,22 @@ async function cmdInput(args) {
  * 子进程预算：用例数越多放得越宽（实测每例 ≈ 0.24s，留 5s/例的余量）。
  * 固定 90s 会让"几十个候选"在慢机器上被误杀，而误杀的表现是"识别子进程失败"——
  * 与真正的识别失败分不开。上限仍由 spawnRecoChild 自己封（120s）。
+ *
+ * 与 `src/runtime/budget.ts` 的 RECO_CHILD_* 常数保持一致（TS 侧同款函数；
+ * unit-call-budget 会对着 __test.recoChildBudget 校一遍，防止两处漂移）。
  */
 function recoChildBudget(cases) {
-  return Math.max(90000, Number(cases) * 5000)
+  const n = Number.isFinite(Number(cases)) ? Math.max(1, Math.floor(Number(cases))) : 1
+  return Math.min(120000, Math.max(90000, n * 5000))
+}
+
+/** 父层剩余预算 → 实际子进程预算：取二者较小；非法 budgetMs 返回 null（明确拒绝）。 */
+function recoChildBudgetFromArgs(args, cases) {
+  const own = recoChildBudget(cases)
+  if (args.budgetMs === undefined || args.budgetMs === null) return own
+  const raw = Number(args.budgetMs)
+  if (!Number.isFinite(raw) || raw <= 0 || raw > 2147483647) return null
+  return Math.min(own, Math.floor(raw))
 }
 
 /* 识别单测：子进程隔离执行（beta 绑定的 post_recognition 在无效模板上会原生崩溃，
@@ -1929,7 +1942,7 @@ function spawnRecoChild(payload, timeoutMs) {
   const out = file + '.out'
   return new Promise((resolve) => {
     execFile(process.execPath, [script, '--cfg', file, '--out', out],
-      { timeout: Math.min(120000, Math.max(10000, timeoutMs)), windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+      { timeout: Math.min(120000, Math.max(1000, timeoutMs)), windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout) => {
         try { fs.rmSync(file, { force: true }) } catch (e) { /* ignore */ }
         try {
@@ -2126,6 +2139,8 @@ async function cmdRecoTest(args) {
   } else cases.push(baseParam)
   let r = null
   try {
+    const childBudget = recoChildBudgetFromArgs(args, cases.length)
+    if (childBudget === null) return { ok: false, error: 'budgetMs 必须是有限正数（≤ 2^31-1）：' + String(args.budgetMs) }
     r = await spawnRecoChild({
       ...(chain.length ? { resourceDirs: dirs } : { resourceDir: dirs[0] }),
       type: String(args.type || 'TemplateMatch'),
@@ -2133,7 +2148,7 @@ async function cmdRecoTest(args) {
       /* 面板场景：模板由调用方裁好落盘传进来（子进程走 override_image），不写进任何资源目录 */
       ...(args.templateImage ? { templateImage: String(args.templateImage) } : {}),
       ...(node ? { node } : (nodeName ? { nodeName } : { cases })),
-    }, recoChildBudget(cases.length))
+    }, childBudget)
   } finally {
     /* 子进程已经读完这张图（spawnRecoChild 会等到它退出），此时删除是安全的 */
     if (tempImage) { try { fs.rmSync(tempImage, { force: true }) } catch (e) { /* ignore */ } }
@@ -3676,5 +3691,5 @@ export const __test = {
   readKfCropSource, buildL2Provenance, pickBalancedCandidates, pickNodeName, readRoi,
   l0EvictToBudget, cmdKfPromote, cmdTplCrop, kfUsageBytes, defaultOutFile, eventFrameAnchor, S,
   pickRecoBox, pickActionBox, anchorFromCacheDedup, checkExpect, blockHash, hashStr,
-  setupAgents, buildLinuxConfig,
+  setupAgents, buildLinuxConfig, recoChildBudget, recoChildBudgetFromArgs,
 }
