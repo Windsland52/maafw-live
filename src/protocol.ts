@@ -98,6 +98,21 @@ export interface CommandContext {
   client?: import('./client/daemon.js').DaemonClient
 }
 
+/**
+ * 命名常驻会话里的请求并发类别。
+ *
+ * - `exclusive`：独占设备会话（连/断、run、输入、起停流、未知命令）。忙时**明确拒绝**，
+ *   不排队——排队到前一条长命令结束才执行，等于让调用方在不知情时迟到动作。
+ * - `control`：停止类控制（stop / daemon run_stop）。长命令执行期间走独立通道立即执行，
+ *   但仍通过同一会话与控制器，绝不新建第二个设备连接。
+ * - `observe`：只读缓存观测（frame status / 已有缓存 frame get / 无 watch 的 events /
+ *   logs / stream status）。可以在长命令执行期间并行；调用点自己保证不隐式连接、不发起
+ *   新的控制器任务。
+ *
+ * 缺省是 `exclusive`：新命令不会被命令名模糊匹配自动放行。
+ */
+export type SessionAccess = 'exclusive' | 'control' | 'observe'
+
 export interface Command {
   name: string
   /** 一行说明，用于顶层 help 列表 */
@@ -113,6 +128,8 @@ export interface Command {
    * 不让"看起来成功了"的空跑存在（stop 停空 daemon、frame get 恒 NO_FRAME 这类）。
    */
   requiresSession?: boolean | ((ctx: CommandContext) => boolean)
+  /** 命名会话的并发分类（见 `SessionAccess`）。缺省 exclusive。 */
+  sessionAccess?: SessionAccess | ((ctx: CommandContext) => SessionAccess)
   run(ctx: CommandContext): Promise<CommandResult>
 }
 

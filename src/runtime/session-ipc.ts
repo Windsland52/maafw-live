@@ -30,7 +30,8 @@ import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, rm
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { cliPackage } from '../pkg.js'
-import type { CommandResult } from '../protocol.js'
+import { EXIT, fail, type CommandResult } from '../protocol.js'
+import { clampWaitMs } from './budget.js'
 
 /** 会话名白名单：字母数字与 `-` `_`，1..48 字符。要进管道名与文件路径，必须收紧。 */
 export function validSessionName(name: string): boolean {
@@ -109,8 +110,12 @@ export interface ServeRequest {
 }
 export interface ServeReply {
     id: number
+    /** 协议 v2：带结构化 `result` 的回执。旧调用方按字段缺失兼容。 */
+    v?: 2
     ok: boolean
     lines: string[]
+    /** 稳定错误标识（如 SESSION_BUSY）；exec 请求同时会在 result.error.code 里给一份 */
+    code?: string
     error?: string
     /** exec 请求的结构化结果（v2）；line 请求没有这个字段 */
     result?: CommandResult
@@ -123,6 +128,8 @@ export interface ServeReply {
 export interface ServeReplyInput {
     ok: boolean
     lines?: string[]
+    /** 稳定错误标识（如 SESSION_BUSY） */
+    code?: string
     error?: string
     /** exec 请求的结构化结果（v2） */
     result?: CommandResult
@@ -130,65 +137,142 @@ export interface ServeReplyInput {
     closing?: boolean
 }
 
-/** 常驻侧：把 repl 的输出按"命令"切段回给调用方。 */
+/**
+ * 命名会话的请求并发类别。分类必须发生在命令执行**之前**：
+ * - exclusive：独占设备会话。已有独占命令在跑时立即 SESSION_BUSY，不排队。
+ * - control：停止类控制，长命令期间也走独立通道（仍用同一会话/控制器）。
+ * - observe：只读缓存观测，可与长命令并行。
+ */
+export type SessionRequestClass = 'exclusive' | 'control' | 'observe'
+
+/** 常驻侧回调：每条请求各自拿自己的输出缓冲（`out`），不再有全局 current/buffer 回执槽。 */
+export interface SessionServerHandlers {
+    classify(req: ServeRequest): SessionRequestClass | Promise<SessionRequestClass>
+    onLine(line: string, reply: (r: ServeReplyInput) => void, out: (line: string) => void): void
+    onExec?(argv: string[], reply: (r: ServeReplyInput) => void, out: (line: string) => void): void
+}
+
+/**
+ * 常驻侧：每条请求独立 socket / id / 输出缓冲 / 完成状态。
+ *
+ * 旧实现只有一个 `current` + 全局 `buffer` + FIFO 队列：`run --timeout 0` 这类长命令
+ * 不返回时，后面的 stop 也只能排队——于是"停止"永远要等任务自己结束，等于没有停止通道。
+ * 现在按命令与参数分类：
+ *   - control（stop）走独立通道，立即执行；
+ *   - observe（缓存帧/事件/状态）并行执行，但只能读缓存、不得隐式连接或起新控制器任务；
+ *   - exclusive 忙时明确拒绝（SESSION_BUSY），不排队——排队到前一条结束后才执行，
+ *     会让调用方在无人知情时迟到执行一个动作/任务。
+ * 异步尾巴（旧 line 路径的 `run 完成…`）仍归会话级 unclaimed 队列，只随下一条
+ * line/exclusive 回执出现，不串进并行的观测回执。
+ */
 export class SessionServer {
     private server: Server | null = null
     private readonly sockets = new Set<Socket>()
-    /** 串行队列：会话共用一条设备连接，命令必须一条条跑完再下一条 */
-    private readonly pending: Array<() => void> = []
-    private buffer: string[] = []
-    private current: { id: number; socket: Socket } | null = null
-
-    /**
-     * @param onLine  REPL 行解释器（旧 kind=line 路径）
-     * @param onExec  argv 分发器（kind=exec）：注入常驻 client 后走 dispatchArgv，
-     *                回执里带结构化 CommandResult——`--session` 下的 --json 信封靠它才存在。
-     *                不给时 exec 请求回 UNSUPPORTED（防"静默按 line 跑了别的命令"）。
-     */
-    constructor(
-        private readonly onLine: (line: string, reply: (r: ServeReplyInput) => void) => void,
-        private readonly onExec?: (argv: string[], reply: (r: ServeReplyInput) => void) => void,
-    ) {}
-
-    /** 供 repl 循环调用：把一行输出归到当前命令的回执里。
-     *
-     * **没有当前命令时不是丢弃，而是挂到"待认领"队列**：`run` 这类命令是异步收尾的
-     * （提交后立刻返回，`run 完成…` 稍后才打），而回执在那之前就发出去了——丢掉的话
-     * 调用方永远看不到任务结果。挂起来随下一条命令的回执一起给，轮询式用法正好能拿到。
-     * 队列有上限：没人认领时不能无限涨（常驻会话可能几天没人问）。 */
-    pushOutput(line: string): void {
-        if (!this.current) {
-            this.unclaimed.push(line)
-            if (this.unclaimed.length > 200) this.unclaimed.splice(0, this.unclaimed.length - 200)
-            return
-        }
-        this.buffer.push(line)
-    }
-
-    /** 连接横幅等：等价于"还没有命令时打的输出"，与异步收尾共用同一条待认领队列。 */
-    pushStartup(line: string): void {
-        this.pushOutput(line)
-    }
-
+    private readonly active = new Set<ActiveRequest>()
+    /** 当前正在执行的那一条 exclusive 请求（只允许一条；control/observe 不占这个槽） */
+    private exclusive: ActiveRequest | null = null
+    /** 启动横幅：第一条请求（不论类别）领取一次 */
+    private readonly startup: string[] = []
+    /** 旧 line 异步命令的迟到输出：只归下一条 line/exclusive，不串给观测 */
     private readonly unclaimed: string[] = []
 
-    private reply(r: ServeReplyInput): void {
-        const cur = this.current
-        if (!cur) return
-        this.current = null
-        /* 一律以服务端缓冲为准：调用方给的 lines 只是形状占位，不能覆盖实际输出 */
+    constructor(private readonly handlers: SessionServerHandlers) {}
+
+    /** 连接横幅等：第一条命令领取一次，与异步收尾分属两个队列。 */
+    pushStartup(line: string): void {
+        this.startup.push(line)
+        if (this.startup.length > 200) this.startup.splice(0, this.startup.length - 200)
+    }
+
+    private pushUnclaimed(line: string): void {
+        this.unclaimed.push(line)
+        if (this.unclaimed.length > 200) this.unclaimed.splice(0, this.unclaimed.length - 200)
+    }
+
+    /** 每条请求自己的输出槽；回执之后才到的输出进会话级待认领队列（异步尾巴）。 */
+    private outFor(req: ActiveRequest): (line: string) => void {
+        return (line: string): void => {
+            if (req.replied) this.pushUnclaimed(line)
+            else req.buffer.push(line)
+        }
+    }
+
+    private reply(req: ActiveRequest, r: ServeReplyInput): void {
+        if (req.replied) return
+        req.replied = true
         const payload: ServeReply = {
-            id: cur.id, ok: r.ok,
+            id: req.id, v: 2, ok: r.ok,
+            ...(r.code ? { code: r.code } : {}),
             ...(r.error ? { error: r.error } : {}),
             ...(r.closing ? { closing: true } : {}),
             ...(r.result ? { result: r.result } : {}),
-            lines: this.buffer,
+            /* 一律以服务端缓冲为准：调用方给的 lines 只是形状占位，不能覆盖实际输出 */
+            lines: req.buffer,
         }
-        this.buffer = []
+        if (!req.closed && !req.socket.destroyed) {
+            try {
+                req.socket.write(JSON.stringify(payload) + '\n')
+            } catch {
+                /* 调用方可能已断开（超时先走），不影响会话继续 */
+            }
+        }
+        if (this.exclusive === req) this.exclusive = null
+        this.active.delete(req)
+    }
+
+    /** exclusive 忙时的明确拒绝：不排队、不静默拖到前一条结束再执行。 */
+    private rejectBusy(req: ServeRequest, socket: Socket): void {
+        const msg = '会话忙：另一条独占命令正在执行（id=' + String(this.exclusive?.id ?? '?') +
+            '）。stop 与缓存观测可并行；其它命令请等它结束或先 stop。'
+        const hint = '先 maafw-live stop --session <name> 停掉在跑任务；观测可试 frame status / events'
+        const payload: ServeReply = req.kind === 'exec'
+            ? {
+                id: req.id, v: 2, ok: false, code: 'SESSION_BUSY', error: msg,
+                lines: [],
+                result: fail('SESSION_BUSY', msg, hint, EXIT.FAIL),
+            }
+            : { id: req.id, v: 2, ok: false, code: 'SESSION_BUSY', error: msg, lines: [] }
         try {
-            cur.socket.write(JSON.stringify(payload) + '\n')
+            socket.write(JSON.stringify(payload) + '\n')
         } catch {
-            /* 调用方可能已断开（超时先走），不影响会话继续 */
+            /* 调用方已断开 */
+        }
+    }
+
+    private async handle(req: ServeRequest, socket: Socket): Promise<void> {
+        let klass: SessionRequestClass = 'exclusive'
+        try {
+            klass = await this.handlers.classify(req)
+        } catch {
+            /* 分类失败按未知命令保守处理：独占、忙时拒绝 */
+            klass = 'exclusive'
+        }
+        if (klass === 'exclusive' && this.exclusive) {
+            this.rejectBusy(req, socket)
+            return
+        }
+        const active: ActiveRequest = {
+            id: req.id, socket, buffer: [], replied: false, closed: false, klass,
+        }
+        this.active.add(active)
+        if (klass === 'exclusive') this.exclusive = active
+        /* 启动横幅给第一条请求；异步尾巴只给 line/exclusive（观测/控制回执不掺旧任务输出） */
+        if (this.startup.length) active.buffer.push(...this.startup.splice(0, this.startup.length))
+        if (klass === 'exclusive' || (req.kind !== 'exec' && klass !== 'observe')) {
+            if (this.unclaimed.length) active.buffer.push(...this.unclaimed.splice(0, this.unclaimed.length))
+        }
+        const finish = (r: ServeReplyInput): void => this.reply(active, r)
+        const out = this.outFor(active)
+        try {
+            if (req.kind === 'exec' && this.handlers.onExec) {
+                this.handlers.onExec(req.argv ?? [], finish, out)
+            } else if (req.kind === 'exec') {
+                finish({ ok: false, code: 'SESSION_UNSUPPORTED', error: '这个常驻进程不支持 exec 请求（请重启会话）' })
+            } else {
+                this.handlers.onLine(String(req.line ?? ''), finish, out)
+            }
+        } catch (e) {
+            finish({ ok: false, error: e instanceof Error ? e.message : String(e) })
         }
     }
 
@@ -219,39 +303,19 @@ export class SessionServer {
                         try {
                             req = JSON.parse(raw) as ServeRequest
                         } catch {
-                            socket.write(JSON.stringify({ id: -1, ok: false, lines: [], error: '请求不是合法 JSON' }) + '\n')
+                            socket.write(JSON.stringify({ id: -1, ok: false, lines: [], code: 'BAD_JSON', error: '请求不是合法 JSON' }) + '\n')
                             continue
                         }
-                        /* 同一时刻只允许一条在跑：会话是**串行**的（共用一条设备连接，
-                         * 并发会让两条命令交错读同一份状态）。后到的排队等前一条回执。 */
-                        const run = (): void => {
-                            this.current = { id: req.id, socket }
-                            /* 待认领的输出（连接横幅、上一条异步命令的收尾）先给，再按本命令的
-                             * 实测输出追加——顺序即时间序，调用方读起来才与交互式 repl 一致。 */
-                            this.buffer = this.unclaimed.splice(0, this.unclaimed.length)
-                            const finish = (r: ServeReplyInput): void => {
-                                this.reply(r)
-                                const next = this.pending.shift()
-                                if (next) next()
-                            }
-                            try {
-                                if (req.kind === 'exec' && this.onExec) {
-                                    this.onExec(req.argv ?? [], finish)
-                                } else if (req.kind === 'exec') {
-                                    finish({ ok: false, error: '这个常驻进程不支持 exec 请求（请重启会话）' })
-                                } else {
-                                    this.onLine(String(req.line ?? ''), finish)
-                                }
-                            } catch (e) {
-                                finish({ ok: false, error: e instanceof Error ? e.message : String(e) })
-                            }
-                        }
-                        if (this.current) this.pending.push(run)
-                        else run()
+                        void this.handle(req, socket)
                     }
                 })
                 socket.on('error', () => this.sockets.delete(socket))
-                socket.on('close', () => this.sockets.delete(socket))
+                socket.on('close', () => {
+                    this.sockets.delete(socket)
+                    /* 调用方断开：标记该 socket 上的请求已关闭，但仍允许命令自然收尾
+                     *（exclusive 槽要等命令真正结束才释放——不能让下一条独占命令并发进来）。 */
+                    for (const a of this.active) if (a.socket === socket) a.closed = true
+                })
             })
             server.on('error', reject)
             server.listen(pipe, () => {
@@ -270,6 +334,7 @@ export class SessionServer {
             }
         }
         this.sockets.clear()
+        for (const a of this.active) a.closed = true
         try {
             this.server?.close()
         } catch {
@@ -278,15 +343,36 @@ export class SessionServer {
     }
 }
 
-/** 调用侧：把一条命令送到已存在的会话，等它那条回执。 */
-export async function sendToSession(
-    meta: SessionMeta,
-    line: string,
-    timeoutMs: number,
-): Promise<ServeReply> {
+interface ActiveRequest {
+    id: number
+    socket: Socket
+    buffer: string[]
+    replied: boolean
+    closed: boolean
+    klass: SessionRequestClass
+}
+
+/** 会话请求超时（区别于"会话不可达"）：任务可能仍在常驻进程里跑。 */
+export class SessionTimeoutError extends Error {
+    readonly code = 'SESSION_TIMEOUT'
+    constructor(message: string) {
+        super(message)
+        this.name = 'SessionTimeoutError'
+    }
+}
+
+let requestSeq = 0
+function nextRequestId(): number {
+    requestSeq = (requestSeq + 1) % 1000
+    return (Date.now() % 1_000_000) * 1000 + requestSeq
+}
+
+/** 调用侧公共实现：一条连接只发一条请求，只认属于这条请求 id 的回执。 */
+async function sendRequest(meta: SessionMeta, payload: Record<string, unknown>, timeoutMs: number): Promise<ServeReply> {
+    const wait = clampWaitMs(timeoutMs)
     return await new Promise<ServeReply>((resolve, reject) => {
         const sock = connect(meta.pipe)
-        const id = Date.now() % 1_000_000_000
+        const id = nextRequestId()
         let buf = ''
         const done = (fn: () => void): void => {
             clearTimeout(timer)
@@ -298,10 +384,12 @@ export async function sendToSession(
             fn()
         }
         const timer = setTimeout(() => {
-            done(() => reject(new Error(`会话 '${meta.name}' 在 ${timeoutMs}ms 内没有回执（会话可能卡在一条长命令上；先 quit 再重试）`)))
-        }, timeoutMs)
+            done(() => reject(new SessionTimeoutError(
+                `会话 '${meta.name}' 在 ${wait}ms 内没有回执（会话可能卡在一条长命令上；任务可能仍在运行，` +
+                `用 maafw-live stop --session ${meta.name} 停止，或 frame status / events 查询；不要重复提交同一任务）`)))
+        }, wait)
         sock.setEncoding('utf8')
-        sock.on('connect', () => sock.write(JSON.stringify({ id, line }) + '\n'))
+        sock.on('connect', () => sock.write(JSON.stringify({ id, ...payload }) + '\n'))
         sock.on('data', (chunk: string) => {
             buf += chunk
             let i
@@ -322,6 +410,15 @@ export async function sendToSession(
         })
         sock.on('error', (e) => done(() => reject(e)))
     })
+}
+
+/** 调用侧：把一条命令送到已存在的会话，等它那条回执。 */
+export async function sendToSession(
+    meta: SessionMeta,
+    line: string,
+    timeoutMs: number,
+): Promise<ServeReply> {
+    return await sendRequest(meta, { kind: 'line', line }, timeoutMs)
 }
 
 /** 调用侧（v2）：把一条 argv 送到会话，等它那条带结构化 result 的回执。
@@ -331,44 +428,7 @@ export async function sendToSessionExec(
     argv: string[],
     timeoutMs: number,
 ): Promise<ServeReply> {
-    return await new Promise<ServeReply>((resolve, reject) => {
-        const sock = connect(meta.pipe)
-        const id = Date.now() % 1_000_000_000
-        let buf = ''
-        const done = (fn: () => void): void => {
-            clearTimeout(timer)
-            try {
-                sock.destroy()
-            } catch {
-                /* ignore */
-            }
-            fn()
-        }
-        const timer = setTimeout(() => {
-            done(() => reject(new Error(`会话 '${meta.name}' 在 ${timeoutMs}ms 内没有回执（会话可能卡在一条长命令上；先 quit 再重试）`)))
-        }, timeoutMs)
-        sock.setEncoding('utf8')
-        sock.on('connect', () => sock.write(JSON.stringify({ id, kind: 'exec', argv }) + '\n'))
-        sock.on('data', (chunk: string) => {
-            buf += chunk
-            let i
-            while ((i = buf.indexOf('\n')) >= 0) {
-                const raw = buf.slice(0, i)
-                buf = buf.slice(i + 1)
-                if (!raw.trim()) continue
-                let rep: ServeReply
-                try {
-                    rep = JSON.parse(raw) as ServeReply
-                } catch {
-                    continue
-                }
-                if (rep.id !== id) continue
-                done(() => resolve(rep))
-                return
-            }
-        })
-        sock.on('error', (e) => done(() => reject(e)))
-    })
+    return await sendRequest(meta, { kind: 'exec', argv }, timeoutMs)
 }
 
 /** 起一个脱离父进程的常驻会话（`--session-serve` 模式）。

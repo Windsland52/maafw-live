@@ -12,7 +12,9 @@ import { parseArgs } from 'node:util'
 import { statSync } from 'node:fs'
 import type { DaemonClient } from '../client/daemon.js'
 import { GLOBAL_OPTIONS, readGlobalFlags, type GlobalFlags } from '../flags.js'
-import { EXIT, fail, type Command, type CommandContext, type CommandResult } from '../protocol.js'
+import {
+  EXIT, fail, type Command, type CommandContext, type CommandResult, type SessionAccess,
+} from '../protocol.js'
 
 /* 命令注册表延迟 import：commands/index 会把全部命令模块求值一遍（含 repl.ts——
  * 而 repl.ts 又 import 本模块）。顶层静态 import 就是"谁先进来谁炸"的循环
@@ -38,16 +40,30 @@ export interface DispatchOutcome {
   result: CommandResult
 }
 
+/**
+ * 只解析、不执行的结果。命名会话要先知道一条请求的并发类别，再决定它走哪条通道；
+ * 分类必须基于**解析后的命令与参数**（`--watch`、别名、位置参数都不能绕过），
+ * 所以它与 `dispatchArgv` 共用同一个 `planDispatch`，不另写一份业务解析。
+ */
+export interface DispatchPlan {
+  cmd: Command | null
+  flags: GlobalFlags
+  ctx?: CommandContext
+  /** 解析阶段就失败（未知命令 / 参数错 / 未实现旗标 / 会话闸门）时的结果 */
+  result?: CommandResult
+}
+
 function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
 }
 
 /**
- * 分发一条 argv（含命令名，即 `argv[0]` 是命令名）。
- * 永不抛异常：BAD_ARGUMENTS / UNKNOWN_COMMAND / SESSION_REQUIRED / UNEXPECTED 都收敛成
- * CommandResult——会话常驻进程不能因为一条坏命令挂掉。
+ * 把一条 argv 解析成"该跑哪个命令、给它什么 ctx"。永不抛异常：BAD_ARGUMENTS /
+ * UNKNOWN_COMMAND / SESSION_REQUIRED / FLAG_NOT_IMPLEMENTED 都收敛成 CommandResult。
+ *
+ * `--help` 在这里也收敛成结果（不执行命令），调用方无需再判。
  */
-export async function dispatchArgv(argv: string[], env: DispatchEnv): Promise<DispatchOutcome> {
+export async function planDispatch(argv: string[], env: DispatchEnv): Promise<DispatchPlan> {
   const { findCommand, suggestCommand } = await registry()
   const head = argv[0] ?? ''
   const cmd = findCommand(head)
@@ -133,14 +149,34 @@ export async function dispatchArgv(argv: string[], env: DispatchEnv): Promise<Di
     }
   }
 
+  return { cmd, flags, ctx }
+}
+
+/**
+ * 分发一条 argv（含命令名，即 `argv[0]` 是命令名）。
+ * 永不抛异常：BAD_ARGUMENTS / UNKNOWN_COMMAND / SESSION_REQUIRED / UNEXPECTED 都收敛成
+ * CommandResult——会话常驻进程不能因为一条坏命令挂掉。
+ */
+export async function dispatchArgv(argv: string[], env: DispatchEnv): Promise<DispatchOutcome> {
+  const plan = await planDispatch(argv, env)
+  if (plan.result !== undefined || !plan.cmd || !plan.ctx) {
+    return { cmd: plan.cmd, flags: plan.flags, result: plan.result ?? fail('UNEXPECTED', '分发计划缺少命令或上下文') }
+  }
   try {
-    return { cmd, flags, result: await cmd.run(ctx) }
+    return { cmd: plan.cmd, flags: plan.flags, result: await plan.cmd.run(plan.ctx) }
   } catch (e) {
     return {
-      cmd, flags,
+      cmd: plan.cmd, flags: plan.flags,
       result: fail('UNEXPECTED', message(e), '这是未预期异常，请把 --json 输出一并反馈', EXIT.FAIL),
     }
   }
+}
+
+/** 读取命令声明的会话并发类别；未声明、未知命令一律按独占（保守）处理。 */
+export function sessionAccessOf(cmd: Command | null, ctx: CommandContext | undefined): SessionAccess {
+  if (!cmd || !ctx) return 'exclusive'
+  const a = cmd.sessionAccess
+  return typeof a === 'function' ? a(ctx) : (a ?? 'exclusive')
 }
 
 export function isDirectory(p: string): boolean {

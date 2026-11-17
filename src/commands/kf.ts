@@ -9,7 +9,7 @@ import { EXIT, fail, type Command, type CommandResult } from '../protocol.js'
 import { defaultFramesDir, describeRecord, loadManifest, resolveFrame } from '../runtime/keyframes.js'
 import { kfPromote, l0Status, withDaemon } from '../runtime/actions.js'
 import { ensureSession } from '../runtime/session.js'
-import { CONNECT_OPTIONS, daemonFail, sessionOptions } from './runtime.js'
+import { CONNECT_OPTIONS, daemonFail, hasConnectArgs, sessionOptions } from './runtime.js'
 
 const DIR_HINT = '库根默认 ~/.maafw-live/frames（与 daemon 的 runDir 一致）'
 
@@ -24,6 +24,14 @@ export const kfCommand: Command = {
   /* promote 要的是"捕获帧的那个 daemon 会话"：一次性进程 seq=0 恒失败
    *（P0-3 L4）。list/resolve/status 离线或边界语义可用，不拦。 */
   requiresSession: (ctx) => ctx.positionals[0] === 'promote',
+  /* status 读 L0 缓存（带连接参数时会先连接，按独占）；list/resolve 是纯离线文件读；
+   * promote 会写库，独占。 */
+  sessionAccess: (ctx) => {
+    const sub = ctx.positionals[0] ?? 'status'
+    if (sub === 'list' || sub === 'resolve') return 'observe'
+    if (sub === 'status') return hasConnectArgs(ctx.values) ? 'exclusive' : 'observe'
+    return 'exclusive'
+  },
 
   async run(ctx): Promise<CommandResult> {
     const sub = ctx.positionals[0] ?? 'status'

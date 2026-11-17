@@ -7,7 +7,7 @@
 import { mkdirSync } from 'node:fs'
 import { watchLogs } from '../runtime/log-watch.js'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { defaultRunDir } from '../client/daemon.js'
+import { defaultRunDir, DaemonCallError } from '../client/daemon.js'
 import { EXIT, fail, type Command, type CommandResult } from '../protocol.js'
 import { parseOptionArgs } from '../option-args.js'
 import * as act from '../runtime/actions.js'
@@ -16,6 +16,7 @@ import { describeSession, ensureSession, SessionError, type SessionOptions } fro
 import { writeRunReceipt } from '../runtime/receipts.js'
 import { pruneDir } from '../runtime/prune.js'
 import { installRunSignalGuard } from '../runtime/signal-guard.js'
+import { parseTaskTimeoutMs } from '../runtime/budget.js'
 
 /** 连接类选项：凡是要设备的命令都接受同一组，保证"怎么连"只有一套说法。 */
 export const CONNECT_OPTIONS = {
@@ -67,11 +68,41 @@ export function sessionOptions(ctx: { values: Record<string, unknown>; cwd: stri
   }
 }
 
+/**
+ * 连接类选项全集。观测命令只有在**没有显式连接参数**时才允许走缓存观测通道：
+ * `frame status --project <dir>` 的 `ensureSession` 会规划并连接设备——那是写操作，
+ * 不能因为命令名是"status"就放行。
+ */
+const CONNECT_ARG_KEYS = [
+  'project', 'controller', 'resource', 'hwnd', 'address', 'kind', 'target',
+  'short-side', 'long-side', 'raw', 'no-pretask',
+] as const
+
+export function hasConnectArgs(values: Record<string, unknown>): boolean {
+  return CONNECT_ARG_KEYS.some((k) => values[k] !== undefined)
+}
+
 /** daemon 抛出的错误翻译成结构化失败。退出码按错误的**性质**分：
  * 前置缺失（脚本找不到 / 会话规划失败）退 4；运行时故障（调用超时、进程退出、发送失败）退 1——
  * 同一个 code 在所有路径退同一个码，agent 才不会按"缺环境"去查"daemon 卡住"。 */
 export function daemonFail(e: unknown, hint?: string): CommandResult {
   if (e instanceof SessionError) return fail(e.code, e.message, hint, EXIT.ENV)
+  if (e instanceof DaemonCallError) {
+    /* 稳定错误标识：调用方/JSON 消费方不靠 message 文本区分三种失败 */
+    if (e.code === 'CALL_TIMEOUT_ALIVE') {
+      return fail('DAEMON_CALL_TIMEOUT', e.message,
+        hint ?? '这条调用超了，但 daemon 仍活着（任务未受影响）：可继续 frame status / events 查询，或 maafw-live stop 停止任务',
+        EXIT.FAIL)
+    }
+    if (e.code === 'CALL_TIMEOUT_RESTARTED') {
+      return fail('DAEMON_UNRESPONSIVE', e.message,
+        hint ?? 'daemon 无应答已重启：需要重新 connect；在跑任务已丢失', EXIT.FAIL)
+    }
+    if (e.code === 'DAEMON_EXIT') {
+      return fail('DAEMON_EXIT', e.message, hint ?? 'daemon 进程已退出：重新 connect', EXIT.FAIL)
+    }
+    return fail('DAEMON_SEND_FAILED', e.message, hint ?? 'daemon 请求发送失败：检查 daemon 是否存活', EXIT.FAIL)
+  }
   const msg = e instanceof Error ? e.message : String(e)
   /* 超时与进程退出是运行时故障，不是前置缺失：退 1，让"重试 / 换参数"排在"装环境"之前 */
   if (/^daemon 调用超时|^daemon 已退出|^daemon 请求发送失败/.test(msg)) {
@@ -252,6 +283,8 @@ export const eventsCommand: Command = {
     '                     该用法主要用于 REPL 之外的脚本在同进程内先跑 run 再查\n' +
     '       每条事件 frame.retained=l0 表示画面还能取（frame get <seq> / kf promote），gone 表示已滚出',
   options: { ...CONNECT_OPTIONS, limit: { type: 'string' }, since: { type: 'string' }, watch: { type: 'string' }, fps: { type: 'string' } },
+  /* 不带 --watch 且没有连接参数时只读 daemon 事件环；--watch 会起帧流，必须独占 */
+  sessionAccess: (ctx) => (ctx.values.watch === undefined && !hasConnectArgs(ctx.values) ? 'observe' : 'exclusive'),
 
   async run(ctx): Promise<CommandResult> {
     const o = sessionOptions(ctx)
@@ -325,6 +358,13 @@ export const frameCommand: Command = {
   usage: 'maafw-live frame status | maafw-live frame get [seq] [--roi x,y,w,h] [--out <png>] [--src auto|full|ring]\n' +
     '        --src full 强制要控制器分辨率原图（L0 已淘汰则报错，绝不给缩小图冒充）',
   options: { ...CONNECT_OPTIONS, roi: { type: 'string' }, out: { type: 'string' }, src: { type: 'string' } },
+  /* frame status / 已有缓存的 frame get 是只读观测；带连接参数时 ensureSession 会连接设备，
+   * 不能算观测。未知子命令保持独占（保守）。 */
+  sessionAccess: (ctx) => {
+    const sub = ctx.positionals[0] ?? 'status'
+    if (sub !== 'status' && sub !== 'get') return 'exclusive'
+    return hasConnectArgs(ctx.values) ? 'exclusive' : 'observe'
+  },
 
   async run(ctx): Promise<CommandResult> {
     const sub = ctx.positionals[0] ?? 'status'
@@ -513,9 +553,9 @@ export const runCommand: Command = {
         return fail('BAD_ARGUMENTS', '--override 不是合法 JSON：' + String((e as Error).message), undefined, EXIT.USAGE)
       }
     }
-    const timeoutMs = typeof ctx.values.timeout === 'string' ? Number(ctx.values.timeout) : 30000
-    if (!Number.isFinite(timeoutMs)) {
-      return fail('BAD_ARGUMENTS', '--timeout 必须是毫秒数', undefined, EXIT.USAGE)
+    const timeoutMs = parseTaskTimeoutMs(typeof ctx.values.timeout === 'string' ? ctx.values.timeout : undefined, 30000)
+    if (timeoutMs === null) {
+      return fail('BAD_ARGUMENTS', '--timeout 必须是有限非负毫秒数（NaN / 负值 / 溢出都拒绝）', undefined, EXIT.USAGE)
     }
     const presetName = typeof ctx.values.preset === 'string' ? ctx.values.preset : null
   const parsedOptions = parseOptionArgs(ctx.values.option)
@@ -714,7 +754,17 @@ export const runCommand: Command = {
         }
       })
     } catch (e) {
-      return daemonFail(e)
+      const r = daemonFail(e, '运行失败：先 maafw-live probe 检查运行时；连接类错误先 maafw-live device 看有没有设备')
+      /* 已开始任务的调用等待超时：不重放、不重跑，明确告知任务可能仍在运行。
+       * 只有会话态（ctx.client 注入）才存在可继续使用的 stop/查询路径。 */
+      if (e instanceof DaemonCallError && e.code === 'CALL_TIMEOUT_ALIVE' && ctx.client) {
+        return {
+          ...r,
+          data: { taskMayStillRun: true, command: 'run' },
+          pending: ['任务可能仍在运行：用 maafw-live stop --session <name> 停止，用 frame status / events 查询；不要重复提交同一任务'],
+        }
+      }
+      return r
     }
   },
 }
@@ -725,6 +775,8 @@ export const stopCommand: Command = {
   usage: 'maafw-live stop',
   /* 一次性形态没意义：停的是自己刚起的空 daemon，回 ok 误导（设计审查 P0-3 L4） */
   requiresSession: true,
+  /* 停止类控制：长 run 执行期间也要走独立通道，不能排在它的回执后面 */
+  sessionAccess: 'control',
 
   async run(ctx): Promise<CommandResult> {
     try {

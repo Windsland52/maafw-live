@@ -10,7 +10,7 @@
 import readline from 'node:readline'
 import { resolve } from 'node:path'
 import { spawnDaemon, type DaemonClient } from '../client/daemon.js'
-import { EXIT, fail, type Command, type CommandContext, type CommandResult, type ExitCode } from '../protocol.js'
+import { EXIT, fail, type CliError, type Command, type CommandContext, type CommandResult, type ExitCode } from '../protocol.js'
 import * as act from '../runtime/actions.js'
 import { defaultFramesDir, describeRecord, loadManifest, resolveFrame } from '../runtime/keyframes.js'
 import { roiOutOfBounds } from '../runtime/reco-args.js'
@@ -21,9 +21,10 @@ import { ocrModelName, suggestThreshold } from './reco.js'
 import { ensureSession, SessionError, type SessionOptions, type SessionState } from '../runtime/session.js'
 import { writeRunReceipt } from '../runtime/receipts.js'
 import {
-  ensureSessionDir, pidAlive, readSessionMeta, sendToSession, sendToSessionExec, SessionServer,
+  ensureSessionDir, pidAlive, readSessionMeta, sendToSession, sendToSessionExec, SessionServer, SessionTimeoutError,
   sessionPipePath, sessionServeLogTail,
   spawnSessionServer, stopSession, validSessionName, waitPipeReady,
+  type ServeRequest, type SessionRequestClass,
 } from '../runtime/session-ipc.js'
 /* 不能 import './index.js' 拿 findCommand：commands/index 也 import 本模块（replCommand），
  * 循环依赖会在"谁先进来"那条路径上炸（Cannot access before initialization）。
@@ -36,9 +37,13 @@ const EXEC_HEADS = new Set([
   'click', 'swipe', 'key', 'keys', 'press', 'dbclick', 'scroll', 'move', 'text',
 ])
 import { CONNECT_OPTIONS, sessionOptions } from './runtime.js'
-import { dispatchArgv } from './dispatch.js'
+import { dispatchArgv, planDispatch, sessionAccessOf } from './dispatch.js'
 import { parseOptionArgs } from '../option-args.js'
 import { cliPackage } from '../pkg.js'
+import { sessionVersionWarning } from '../runtime/session-forward.js'
+import {
+  DEFAULT_FORWARD_WAIT_MS, SESSION_START_WAIT_MS, forwardWaitForArgv, parseTaskTimeoutMs,
+} from '../runtime/budget.js'
 
 const HELP = [
   '命令：',
@@ -673,9 +678,9 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
               if (!entry) { out('用法：run <entry> [--timeout ms|0] [--preset name] [--override json] [--resource-dir d] [--option k=v 可多次] [--watch]'); break }
               const wantWatch = tokens.includes('--watch')
               const rawTimeout = readFlag(tokens, '--timeout')
-              const timeout = rawTimeout === undefined ? 30000 : Number(rawTimeout)
-              if (!Number.isFinite(timeout)) {
-                out('--timeout 必须是毫秒数（收到 ' + JSON.stringify(rawTimeout) + '）')
+              const timeout = parseTaskTimeoutMs(rawTimeout, 30000)
+              if (timeout === null) {
+                out('--timeout 必须是有限非负毫秒数（收到 ' + JSON.stringify(rawTimeout) + '；NaN / 负值 / 溢出都拒绝）')
                 break
               }
               const overrideRaw = readFlag(tokens, '--override')
@@ -1136,6 +1141,7 @@ async function runNamedSession(name: string, ctx: CommandContext): Promise<Comma
   if (wantStatus) {
     if (!existing) return { exitCode: EXIT.OK, human: ['会话 ' + name + '：不存在'], data: { name, exists: false } }
     const alive = pidAlive(existing.pid)
+    const versionWarn = sessionVersionWarning(existing, name)
     return {
       exitCode: EXIT.OK,
       human: [
@@ -1148,6 +1154,7 @@ async function runNamedSession(name: string, ctx: CommandContext): Promise<Comma
             ? ' —— 当前 ' + cliPackage().version + '，混版'
             : ''),
       ],
+      ...(versionWarn ? { warnings: [versionWarn] } : {}),
       data: { ...existing, alive },
     }
   }
@@ -1168,14 +1175,14 @@ async function runNamedSession(name: string, ctx: CommandContext): Promise<Comma
       if (ctx.values[k] === true) connectArgs[k] = true
     }
     meta = spawnSessionServer(name, process.argv[1] ?? '', connectArgs)
-    const ready = await waitPipeReady(meta.pipe, 20000)
+    const ready = await waitPipeReady(meta.pipe, SESSION_START_WAIT_MS)
     if (!ready) {
       /* 真因几乎都在常驻进程自己的日志里（最常见的两种：POSIX 残留 socket 的 EADDRINUSE、
-       * 连接参数不合法）。不读回来就只剩"20s 不可连"这种没法行动的说法。 */
+       * 连接参数不合法）。不读回来就只剩"不可连"这种没法行动的说法。 */
       const tail = sessionServeLogTail(name)
       stopSession(name)
       return fail('SESSION_NOT_READY',
-        '会话 ' + name + ' 起了但管道 ' + meta.pipe + ' 20s 内不可连（常驻进程启动即失败）',
+        '会话 ' + name + ' 起了但管道 ' + meta.pipe + ' ' + SESSION_START_WAIT_MS + 'ms 内不可连（常驻进程启动即失败）',
         (tail.length ? '常驻进程日志尾部：\n    ' + tail.join('\n    ') + '\n' : '') +
         '    常见原因：POSIX 上残留 socket 未被清（删掉 ' + meta.pipe + ' 重试）；连接参数不合法（多设备未给 --address）',
         EXIT.FINDINGS)
@@ -1204,7 +1211,17 @@ async function runNamedSession(name: string, ctx: CommandContext): Promise<Comma
         const l = await ask()
         if (l === null) break
         if (!l.trim()) continue
-        const rep = await sendToSession(meta, l, 600000)
+        let rep
+        try {
+          rep = await sendToSession(meta, l, waitForReplLine(l))
+        } catch (e) {
+          if (e instanceof SessionTimeoutError) {
+            /* 任务可能仍在会话里跑：不要自动重发，提示可用的 stop/查询路径 */
+            process.stdout.write('错误：' + e.message + '\n')
+            break
+          }
+          throw e
+        }
         for (const o of rep.lines) process.stdout.write(o + '\n')
         if (rep.error) process.stdout.write('错误：' + rep.error + '\n')
         if (rep.closing || /^(quit|exit)\s*$/i.test(l.trim())) break
@@ -1212,7 +1229,7 @@ async function runNamedSession(name: string, ctx: CommandContext): Promise<Comma
     } finally {
       rl.close()
     }
-    return { exitCode: EXIT.OK, human: ['会话 ' + name + ' 保持运行（用 --session-stop ' + name + ' 收掉）'], data: { name, pid: meta.pid } }
+    return { exitCode: EXIT.OK, human: ['会话 ' + name + ' 保持运行（用 maafw-live repl --session ' + name + ' --session-stop 收掉）'], data: { name, pid: meta.pid } }
   }
 
   /* 带 --cmd：逐条串行送进会话。能翻成 argv 的走 exec（结构化 result 随回执回来——
@@ -1220,11 +1237,34 @@ async function runNamedSession(name: string, ctx: CommandContext): Promise<Comma
    * wait stable 这类）仍走 line 路径由常驻侧 switch 解释。 */
   const human: string[] = []
   const results: Array<CommandResult | null> = []
+  const warnings: string[] = []
+  const versionWarn = sessionVersionWarning(meta, name)
+  if (versionWarn) warnings.push(versionWarn)
+  let failure: CliError | undefined
   let exitCode: ExitCode = EXIT.OK
   for (const line of cmds) {
     const argv = replToArgv(line)
+    let rep
+    try {
+      if (argv) {
+        rep = await sendToSessionExec(meta, argv, forwardWaitForArgv(argv, false))
+      } else {
+        rep = await sendToSession(meta, line, waitForReplLine(line))
+      }
+    } catch (e) {
+      if (e instanceof SessionTimeoutError) {
+        human.push('错误：' + e.message)
+        failure = {
+          code: 'SESSION_TIMEOUT',
+          message: e.message,
+          hint: '任务可能仍在运行：用 maafw-live stop --session ' + name + ' 停止，用 frame status / events 查询；不要重复提交同一任务',
+        }
+        if (exitCode === EXIT.OK) exitCode = EXIT.FAIL
+        break
+      }
+      throw e
+    }
     if (argv) {
-      const rep = await sendToSessionExec(meta, argv, 600000)
       /* rep.lines = 待认领输出（连接横幅、上一条异步收尾）+ 本命令 human——并入
        * result.human，否则 --json 下横幅与异步尾巴整条丢（forwardToSession 同款逻辑） */
       if (rep.result && rep.lines.length) rep.result.human = rep.lines
@@ -1237,7 +1277,6 @@ async function runNamedSession(name: string, ctx: CommandContext): Promise<Comma
       if (exitCode === EXIT.OK && !rep.result && rep.error) exitCode = EXIT.FAIL
       continue
     }
-    const rep = await sendToSession(meta, line, 600000)
     human.push(...rep.lines)
     results.push(null)
     if (rep.error) {
@@ -1252,6 +1291,8 @@ async function runNamedSession(name: string, ctx: CommandContext): Promise<Comma
   return {
     exitCode,
     human,
+    ...(warnings.length ? { warnings } : {}),
+    ...(failure ? { error: failure } : {}),
     /* results 与 cmds 对齐；REPL 方言条目为 null（line 路径没有结构化结果） */
     data: { name, pid: meta.pid, results },
   }
@@ -1283,6 +1324,11 @@ export function replToArgv(line: string): string[] | null {
     case 'wait':
       if (t[1] === 'stable' || t[1] === 'change') return ['wait', '--mode', t[1], ...t.slice(2)]
       return null
+    case 'frame':
+      /* `frame diff` 只在 REPL 里有（顶层 frame 命令没有 diff 子命令）：留 line 路径，
+       * 不能翻成 argv 交给 dispatchArgv，否则 `--cmd "frame diff ..."` 会报未知子命令。 */
+      if (t[1] === 'diff') return null
+      return t
     case 'help': case 'quit': case 'exit': case 'stream': case 'logs': case 'repl':
       return null
     default:
@@ -1290,6 +1336,56 @@ export function replToArgv(line: string): string[] | null {
        * REPL 私有的 touchdown/touchmove/touchup 手势等留 line 路径。 */
       return EXEC_HEADS.has(head) ? t : null
   }
+}
+
+/**
+ * REPL 私有命令（走 line 路径）的并发分类。只按**解析后的 head / 子命令**判定：
+ * 不做命令名模糊匹配，未知一律独占（保守）。
+ */
+function classifyReplLine(line: string): SessionRequestClass {
+  const t = tokenize(line)
+  const head = t[0]
+  if (!head) return 'exclusive'
+  if (head === 'stop') return 'control'
+  if (head === 'help' || head === 'logs' || head === 'events') return 'observe'
+  if (head === 'stream') return t[1] === undefined || t[1] === 'status' ? 'observe' : 'exclusive'
+  /* REPL 的 frame 全部只读本地事件环或 daemon 缓存，不发新截图/控制器任务 */
+  if (head === 'frame') return 'observe'
+  if (head === 'kf') {
+    const sub = t[1] ?? 'status'
+    return sub === 'status' || sub === 'list' || sub === 'resolve' ? 'observe' : 'exclusive'
+  }
+  return 'exclusive'
+}
+
+/**
+ * 一条会话请求的并发分类。exec 与真实执行共用 `planDispatch`（同一份参数解析），
+ * 所以 `--watch`、别名、位置参数都绕不过去；line 先经 `replToArgv` 翻译，
+ * 翻不了的 REPL 私有命令再按 head/子命令判定。
+ */
+async function classifySessionRequest(req: ServeRequest, client: DaemonClient): Promise<SessionRequestClass> {
+  const cwd = process.cwd()
+  if (req.kind === 'exec') {
+    const argv = req.argv ?? []
+    const plan = await planDispatch(argv, { client, cwd })
+    /* --help 是纯文本；其它解析错误不碰设备，但保持保守分类 */
+    if (plan.result !== undefined) return argv.includes('--help') || argv.includes('-h') ? 'observe' : 'exclusive'
+    return sessionAccessOf(plan.cmd, plan.ctx)
+  }
+  const line = String(req.line ?? '')
+  const argv = replToArgv(line)
+  if (argv) {
+    const plan = await planDispatch(argv, { client, cwd })
+    if (plan.result !== undefined) return 'exclusive'
+    return sessionAccessOf(plan.cmd, plan.ctx)
+  }
+  return classifyReplLine(line)
+}
+
+/** 一条待发送命令的等待预算：能翻成 argv 的按命令预算，REPL 方言沿用保守上限。 */
+function waitForReplLine(line: string, mayStartSession = false): number {
+  const argv = replToArgv(line)
+  return argv ? forwardWaitForArgv(argv, mayStartSession) : DEFAULT_FORWARD_WAIT_MS
 }
 
 /** 常驻侧：从命名管道收命令，交给与交互式 repl 同一份 `runReplLine` 执行。 */
@@ -1301,9 +1397,10 @@ async function runSessionServer(name: string, ctx: CommandContext): Promise<Comm
     state.plan = s.plan ?? null
   }
 
-  const server = new SessionServer(
-    (line, reply) => {
-      void runReplLine(line, { client, out: (l) => server.pushOutput(l), state, remember })
+  const server = new SessionServer({
+    classify: (req) => classifySessionRequest(req, client),
+    onLine: (line, reply, out) => {
+      void runReplLine(line, { client, out, state, remember })
         .then((step) => {
           reply({ ok: true, lines: [], ...(step === 'quit' ? { closing: true } : {}) })
           if (step === 'quit') {
@@ -1318,20 +1415,20 @@ async function runSessionServer(name: string, ctx: CommandContext): Promise<Comm
         .catch((e) => reply({ ok: false, lines: [], error: e instanceof Error ? e.message : String(e) }))
     },
     /* exec 路径：argv → dispatchArgv（与一次性 CLI 同一份实现），result 结构化回给调用方。
-     * human 行同时推进回执缓冲——非 --json 的调用方要的文本、会话日志都靠它。 */
-    (argv, reply) => {
+     * human 行同时推进本请求的回执缓冲——非 --json 的调用方要的文本、会话日志都靠它。 */
+    onExec: (argv, reply, out) => {
       void dispatchArgv(argv, { client, cwd: process.cwd() })
         .then(({ result }) => {
-          for (const l of result.human ?? []) server.pushOutput(l)
+          for (const l of result.human ?? []) out(l)
           reply({
             ok: result.exitCode === EXIT.OK || result.exitCode === EXIT.FINDINGS,
             result,
-            ...(result.error ? { error: result.error.message } : {}),
+            ...(result.error ? { code: result.error.code, error: result.error.message } : {}),
           })
         })
         .catch((e) => reply({ ok: false, error: e instanceof Error ? e.message : String(e) }))
     },
-  )
+  })
 
   /* 先建连接、再 listen：反过来的话命令可能在 `ensureSession` 完成**之前**到达，
    * 那条命令会跑在一个还没连接的会话上（表现为"第一条命令报未连接，第二条才好"）。
@@ -1362,7 +1459,7 @@ async function runSessionServer(name: string, ctx: CommandContext): Promise<Comm
   } catch (e) {
     try { client.close() } catch { /* ignore */ }
     return fail('SESSION_PIPE_FAILED', '命名管道 ' + pipe + ' 监听失败：' + (e instanceof Error ? e.message : String(e)),
-      '同名会话可能已在跑；用 --session-status ' + name + ' 查，或 --session-stop ' + name + ' 收掉', EXIT.FINDINGS)
+      '同名会话可能已在跑；用 repl --session ' + name + ' --session-status 查，或 repl --session ' + name + ' --session-stop 收掉', EXIT.FINDINGS)
   }
   /* 横幅在 listen 之后入待认领队列：它在第一条命令的回执里出现，与交互式 repl 的"先报连接"一致 */
   for (const l of startup) server.pushStartup(l)
