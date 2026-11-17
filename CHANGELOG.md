@@ -5,6 +5,38 @@ maafw-live 的重要更改记录。格式参考 [Keep a Changelog](https://keepa
 
 ## [Unreleased]
 
+### 新增
+
+- **会话运行期停止与观测**：命名会话的 `SessionServer` 改为每条请求独立 socket / 请求 id / 输出缓冲 /
+  完成状态，按解析后的命令与参数分 `exclusive` / `control` / `observe`。长 run 未结束时 `stop`
+  走独立控制通道直达 daemon 的 `run_stop`；`frame status`、已有缓存的 `frame get`、无 `--watch` 的
+  `events` 可并行读缓存，不隐式 `connect` / `screencap` / `stream_start`；第二个 `run` 或输入命令
+  立即回 `SESSION_BUSY`，不再排队到前一条结束才迟到执行。旧 line 异步尾巴仍归会话级 `unclaimed`，
+  只随下一条 line / exclusive 回执出现，不串进 control / observe 回执。新增
+  `test/unit-session-control.mjs` 与可控桩。
+- **工作台接入验收**：新增 `scripts/accept-workbench.mjs` 与 `docs/workbench-integration.md`：
+  常驻会话 → 预览 → 固定具体 seq → `frame get --src full` + `kf promote` 同一捕获 → 断开会话 →
+  离线 `kf resolve` + `crop --from-kf`；覆盖源帧已淘汰、仅有 L1、帧尺寸变化与解析后源文件被替换
+  （真机重连改尺寸沿用 `accept-emulator` R1），并验证长任务期间缓存观测与停止通道。脚本显式接收
+  设备 / 项目参数，不默认猜地址，只清理自建会话、文件与临时库。
+
+### 变更
+
+- **调用预算与超时语义**：任务时限与调用等待时限分开命名——`run --timeout` 原值只决定 daemon 何时
+  `post_stop`（`0` = 不自动停）；客户端等待按任务时限 + 准备 / 收尾余量计算，`run --timeout 0` 的
+  24h 是**等待上限**，不是任务停止时间。`run --session` 转发不再被固定 600s 提前截断，首次启动 /
+  死会话重起另加 180s 启动预算。`reco_test` 新增 `budgetMs?`（父层剩余预算，daemon 取自身
+  `recoChildBudget` 与它的较小值，非法值直接拒绝），reco 子进程预算按用例数在 90s–120s 之间并受
+  父层剩余约束；超时后不重放动作、不重跑任务，保留 `stop` / `frame status` / `events` 查询路径。
+  `DaemonCallError` 新增稳定错误码 `CALL_TIMEOUT_ALIVE` / `CALL_TIMEOUT_RESTARTED` / `DAEMON_EXIT` /
+  `SEND_FAILED`，会话侧新增 `SESSION_TIMEOUT` / `SESSION_BUSY`；调用超时后先做 3s `ping` 探活，
+  有应答只失败该次调用，无应答才硬杀重启。
+- **混版会话告警进入 JSON**：会话创建版本与当前 CLI 不一致时，human 提示保留，并在
+  `CommandResult.warnings` 首位追加 `session-version-mismatch:` 前缀的稳定告警；不覆盖业务结果
+  自身的 warnings，不改变 `data` / `exitCode` / `error`；旧 meta 缺少 `cliVersion` 时不虚构不一致。
+  `repl --session --cmd --json` 的顶层 `warnings` 同样带出。新增 `test/unit-session-warnings.mjs`
+  覆盖同版 / 混版 / 缺 `cliVersion` / 原有业务 warnings 四类。
+
 ## [0.4.0] - 2026-11-14
 
 ### 新增

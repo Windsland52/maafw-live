@@ -100,6 +100,41 @@ maa> quit
 printf "probe\nquit\n" | maafw-live repl      # 脚本 / agent 用法
 ```
 
+### 命名会话：`--session`
+
+`repl` 的连接是进程态的；要让帧流、事件环、L0 缓存与在跑任务跨命令保留，用命名会话：
+首次 `repl --session <name>` 起一个常驻会话，之后所有命令加 `--session <name>` 复用同一个 daemon。
+
+```bash
+# 首次：起会话（连接参数记进会话 meta，可同时给 --cmd）
+maafw-live repl --session m9a --project ./my-maa-project --cmd "stream start --fps 10"
+
+# 后续：任意一次性命令加 --session，发给同一个会话
+maafw-live frame status --session m9a
+maafw-live run StartUp --timeout 0 --session m9a --json
+
+# 长 run 期间：stop 走独立控制通道；已有缓存的 frame status / frame get / 无 --watch 的 events 可并行读
+maafw-live stop --session m9a
+maafw-live frame get 42 --session m9a --json
+
+# 查看 / 收掉会话
+maafw-live repl --session m9a --session-status
+maafw-live repl --session m9a --session-stop
+```
+
+- **首次起会话**用 `repl --session <name>`（可同时给 `--project` / `--kind` 等连接参数和 `--cmd`）；
+  之后同 name 的 `--session` 调用直接复用。会话进程死了会按 meta 里的连接参数自动重起。
+- **长任务期间**：`stop` 不排在 run 回执后面，而是走独立控制通道直达 daemon；不带连接参数的
+  `frame status` / `frame get`（已有缓存）/ 无 `--watch` 的 `events` 可并行读缓存，不触发新的
+  连接、截图或起流。第二个 `run` / 输入命令忙时会得到 `SESSION_BUSY`，不会排队到任务结束才执行。
+- **混版**：会话由旧版 CLI 起、当前 CLI 已升级时，human 提示保留；`--json` 信封的 `warnings`
+  追加 `session-version-mismatch:` 前缀的稳定告警，原有业务 warnings 不被覆盖。
+- **可解析**：`--json` 输出仍是标准信封（`exitCode` / `data` / `warnings` / `error`），
+  `repl --session --cmd ... --json` 的 `data.results[]` 逐条带结构化结果，不是只有 `{name,pid}`。
+
+工作台接入（常驻会话 → 预览 → 固定具体 seq → 留存 → 离线裁剪）的验收动线与边界见
+[`docs/workbench-integration.md`](docs/workbench-integration.md)。
+
 ## 坐标系（最容易出错的一条）
 
 识别与输入共用**控制器分辨率空间**：默认按项目的 `display_short_side` 缩放（缺省短边 720）。
