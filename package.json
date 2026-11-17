@@ -15,7 +15,8 @@
     "skills",
     "docs/daemon-protocol.md",
     "docs/keyframe-retention-contract-v0.md",
-    "docs/session-unify-v0.md"
+    "docs/session-unify-v0.md",
+    "docs/workbench-integration.md"
   ],
   "repository": {
     "type": "git",
@@ -81,6 +82,7 @@
     "accept:crop": "node scripts/accept-crop-fromkf.mjs",
     "accept:roi-compare": "node scripts/accept-roi-compare.mjs",
     "accept:reco-node": "node scripts/accept-reco-node.mjs",
+    "accept:workbench": "node scripts/accept-workbench.mjs",
     "survey:crop": "node scripts/survey-crop.mjs",
     "survey:som": "node scripts/survey-som.mjs",
     "accept": "node scripts/accept-emulator.mjs"
