@@ -47,7 +47,7 @@ export const RECO_CHILD_MIN_MS = 90_000
 export const RECO_CHILD_PER_CASE_MS = 5_000
 export const RECO_CHILD_CAP_MS = 120_000
 
-/** 识别调用等待：子进程预算之外的资源准备/回执余量。 */
+/** 识别调用等待相对子进程预算的准备 / 传输 / 收尾余量。 */
 export const RECO_RESOURCE_MARGIN_MS = 20_000
 
 /** 调用超时后的 ping 探活窗（与 client/daemon.ts 的实现一致）。 */
@@ -115,23 +115,35 @@ export function recoChildBudgetMs(cases: number): number {
   return Math.min(RECO_CHILD_CAP_MS, Math.max(RECO_CHILD_MIN_MS, n * RECO_CHILD_PER_CASE_MS))
 }
 
-/** 父层剩余预算约束下的 reco 子进程预算：不超过父层剩余减 5s 回执余量。 */
-export function recoChildBudgetForParent(cases: number, parentRemainingMs?: number): number {
-  const own = recoChildBudgetMs(cases)
-  if (parentRemainingMs === undefined) return own
-  const rem = validDurationMs(parentRemainingMs) ?? 0
-  return Math.max(0, Math.min(own, rem - 5_000))
-}
-
 /**
- * 识别调用等待：子层预算 + 资源准备余量；给了父层剩余预算时取二者较小值（再留 5s 回执余量）。
- * 保证"同一项工作向下传递剩余预算"，不会每过一层重新得到完整时限。
+ * 识别调用等待：先定本层总剩余，再让子进程预算从中扣准备 / 传输 / 收尾。
+ * 有父层剩余时取 `min(子进程预算 + 余量, 父层剩余)`。子预算是等待减去余量，
+ * 准备阶段由调用等待承担；等待短于余量时子预算为 0，拒绝启动。
  */
 export function recoCallWaitMs(cases: number, parentRemainingMs?: number): number {
   const want = recoChildBudgetMs(cases) + RECO_RESOURCE_MARGIN_MS
   if (parentRemainingMs === undefined) return Math.min(TIMER_MAX_MS, want)
   const rem = validDurationMs(parentRemainingMs) ?? 0
-  return Math.max(0, Math.min(want, rem - 5_000))
+  return Math.max(0, Math.min(want, rem))
+}
+
+/** 父层剩余（或由它推出的调用等待）约束下的 reco 子进程预算：调用等待减去准备 / 收尾余量。 */
+export function recoChildBudgetForParent(cases: number, parentRemainingMs?: number): number {
+  const wait = recoCallWaitMs(cases, parentRemainingMs)
+  return Math.max(0, Math.min(recoChildBudgetMs(cases), wait - RECO_RESOURCE_MARGIN_MS))
+}
+
+/**
+ * daemon 启动子进程前的剩余超时：从已声明的子预算里扣掉本请求已耗时。
+ * 不设 1s 地板——低预算抬到 1s 会反向放大，让本该立刻放弃的调用继续占坑。
+ */
+export function recoSpawnTimeoutMs(budgetMs: unknown, elapsedMs: unknown = 0): number {
+  const budget = validDurationMs(budgetMs)
+  if (budget === null || budget <= 0) return 0
+  const elapsed = Math.max(0, validDurationMs(elapsedMs) ?? 0)
+  const rem = budget - elapsed
+  if (rem <= 0) return 0
+  return Math.min(RECO_CHILD_CAP_MS, rem)
 }
 
 /** 单调时钟剩余量（进程内使用）。 */

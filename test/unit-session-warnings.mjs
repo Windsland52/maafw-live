@@ -9,7 +9,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -17,6 +17,10 @@ import { fileURLToPath } from 'node:url'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CLI = join(HERE, '..', 'bin', 'maafw-live.mjs')
 const STUB = join(HERE, 'fixtures', 'stub-recording-daemon.mjs')
+
+const ISO_ROOT = mkdtempSync(join(tmpdir(), 'maafw-warn-iso-'))
+mkdirSync(join(ISO_ROOT, 'runs'), { recursive: true })
+mkdirSync(join(ISO_ROOT, 'daemon'), { recursive: true })
 
 let seq = 0
 const sessionName = () => 'w' + process.pid.toString(36) + (seq++).toString(36)
@@ -37,7 +41,15 @@ function dropLog(name) {
 
 function spawnCli(args, logPath, extraEnv = {}, timeoutMs = 30000) {
     const child = spawn(process.execPath, [CLI, ...args], {
-        env: { ...process.env, MAA_DAEMON: STUB, MAAFW_STUB_LOG: logPath, ...extraEnv },
+        env: {
+            ...process.env,
+            MAA_DAEMON: STUB,
+            MAAFW_STUB_LOG: logPath,
+            MAAFW_LIVE_RUNS_DIR: join(ISO_ROOT, 'runs'),
+            MAAFW_LIVE_RUN_DIR: join(ISO_ROOT, 'daemon'),
+            MAAFW_LIVE_NO_UPDATE_CHECK: '1',
+            ...extraEnv,
+        },
         stdio: ['ignore', 'pipe', 'pipe'],
     })
     let out = ''

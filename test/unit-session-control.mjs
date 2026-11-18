@@ -8,6 +8,8 @@
  *    且不触发 connect / screencap / stream_start；
  *  - 带连接参数的 frame status 不能走观测通道（ensureSession 会连接设备）；
  *  - 第二个 run / input 忙时明确拒绝，不排队到前一条结束；
+ *  - 交互式 line `run` 立即回「已提交」，但独占槽持有到任务结束（click 仍 SESSION_BUSY）；
+ *  - line `quit` / `exit` 走 control，长 run 期间可收掉会话，不报 SESSION_BUSY；
  *  - stop 幂等，停完会话仍可继续用。
  *
  * 复用了 unit-session-named 的隔离会话与清理模式；桩见 fixtures/stub-run-control-daemon.mjs。
@@ -15,16 +17,22 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { readSessionMeta, sendToSessionExec, SessionTimeoutError } from '../lib/runtime/session-ipc.js'
-import { replToArgv } from '../lib/commands/repl.js'
+import { readSessionMeta, sendToSession, sendToSessionExec, SessionTimeoutError } from '../lib/runtime/session-ipc.js'
+import { classifyReplLine, replToArgv } from '../lib/commands/repl.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CLI = join(HERE, '..', 'bin', 'maafw-live.mjs')
 const STUB = join(HERE, 'fixtures', 'stub-run-control-daemon.mjs')
+
+const ISO_ROOT = mkdtempSync(join(tmpdir(), 'maafw-ctl-iso-'))
+const ISO_RUNS = join(ISO_ROOT, 'runs')
+const ISO_RUN = join(ISO_ROOT, 'daemon')
+mkdirSync(ISO_RUNS, { recursive: true })
+mkdirSync(ISO_RUN, { recursive: true })
 
 let seq = 0
 const sessionName = () => 'c' + process.pid.toString(36) + (seq++).toString(36)
@@ -60,9 +68,17 @@ async function waitFor(pred, timeoutMs, what) {
     }
 }
 
-function spawnCli(args, logPath, timeoutMs = 60000) {
+function spawnCli(args, logPath, timeoutMs = 60000, extraEnv = {}) {
     const child = spawn(process.execPath, [CLI, ...args], {
-        env: { ...process.env, MAA_DAEMON: STUB, ...(logPath ? { MAAFW_STUB_LOG: logPath } : {}) },
+        env: {
+            ...process.env,
+            MAA_DAEMON: STUB,
+            MAAFW_LIVE_RUNS_DIR: ISO_RUNS,
+            MAAFW_LIVE_RUN_DIR: ISO_RUN,
+            MAAFW_LIVE_NO_UPDATE_CHECK: '1',
+            ...(logPath ? { MAAFW_STUB_LOG: logPath } : {}),
+            ...extraEnv,
+        },
         stdio: ['ignore', 'pipe', 'pipe'],
     })
     let out = ''
@@ -127,6 +143,7 @@ test('长 run 未完成时 stop 到达 daemon，两个调用各收各的回执',
     const runEnv = parseJson(runR.out)
     assert.equal(runEnv.ok, false)
     assert.equal(runEnv.data.record.stopped, true, 'run 回执应标记 stopped：' + runR.out)
+    assert.equal(runEnv.data.record.stopReason, 'run_stop', '手动停必须是 run_stop：' + runR.out)
     assert.equal(runEnv.data.record.timeoutMs, 0, 'timeout=0 原值要保留在 record 里')
 
     /* 两个回执不串台：run 的输出里不能出现 stop 的 human；stop 的输出里不能出现 run 结论 */
@@ -298,6 +315,106 @@ test('replToArgv：frame diff 留给 REPL line 路径，frame get/status 仍是 
     assert.deepEqual(replToArgv('frame status'), ['frame', 'status'])
 })
 
+test('classifyReplLine：quit/exit/stop 是 control，help 是观测，run 仍独占', () => {
+    assert.equal(classifyReplLine('quit'), 'control')
+    assert.equal(classifyReplLine('exit'), 'control')
+    assert.equal(classifyReplLine('stop'), 'control')
+    assert.equal(classifyReplLine('help'), 'observe')
+    assert.equal(classifyReplLine('logs'), 'observe')
+    assert.equal(classifyReplLine('run StartUp'), 'exclusive')
+})
+
+test('交互式 line run 占用独占槽：click 忙拒绝，stop/观测仍可用', async (t) => {
+    const name = sessionName()
+    const log = stubLogFor(name).path
+    const res = makeRunDir()
+    const userRuns = join(homedir(), '.maafw-live', 'runs')
+    const listJson = (dir) => existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.json')).sort() : []
+    const beforeUser = listJson(userRuns)
+    const isolatedBefore = listJson(ISO_RUNS)
+    t.after(async () => { await cleanup(name); try { rmSync(res, { recursive: true, force: true }) } catch { /* ignore */ } })
+
+    await startSession(name, log)
+    const meta = readSessionMeta(name)
+    assert.ok(meta, '会话 meta 应存在')
+
+    const line = await sendToSession(meta, 'run StartUp --resource-dir "' + res.replaceAll('\\', '/') + '" --timeout 0', 8000)
+    assert.match((line.lines ?? []).join('\n'), /已提交/, 'line run 仍立即回已提交：' + JSON.stringify(line))
+    await waitFor(() => readLog(log).some((m) => m.cmd === 'run'), 20000, 'run 到达 daemon')
+
+    const click = await sendToSessionExec(meta, ['click', '1', '1'], 8000)
+    assert.equal(click.code, 'SESSION_BUSY', 'line run 未结束时 click 应忙拒绝：' + JSON.stringify(click))
+    assert.equal(click.ok, false)
+    assert.equal(click.result?.error?.code, 'SESSION_BUSY')
+    assert.ok(!readLog(log).some((m) => m.cmd === 'input'), 'click 不得到达 daemon：' + JSON.stringify(readLog(log).map((m) => m.cmd)))
+
+    const obs = await spawnCli(['frame', 'status', '--session', name, '--json'], log).done
+    assert.equal(obs.code, 0, '缓存观测应仍可用：' + obs.out)
+    const stop = await spawnCli(['stop', '--session', name, '--json'], log).done
+    assert.equal(stop.code, 0, 'stop 应仍可用：' + stop.out)
+
+    await waitFor(() => listJson(ISO_RUNS).length > isolatedBefore.length, 15000, '隔离 runs 目录出现新回执')
+    assert.deepEqual(listJson(userRuns), beforeUser, '不得改写用户默认 runs 目录')
+    assert.ok(listJson(ISO_RUNS).some((f) => f.startsWith('run-')), '回执应写进隔离 runs 目录')
+})
+
+test('交互式 line run 期间 quit 走 control，不报 SESSION_BUSY', async (t) => {
+    const name = sessionName()
+    const log = stubLogFor(name).path
+    const res = makeRunDir()
+    t.after(async () => { await cleanup(name); try { rmSync(res, { recursive: true, force: true }) } catch { /* ignore */ } })
+
+    await startSession(name, log)
+    const meta = readSessionMeta(name)
+    assert.ok(meta, '会话 meta 应存在')
+
+    const line = await sendToSession(meta, 'run StartUp --resource-dir "' + res.replaceAll('\\', '/') + '" --timeout 0', 8000)
+    assert.match((line.lines ?? []).join('\n'), /已提交/, 'line run 仍立即回已提交：' + JSON.stringify(line))
+    await waitFor(() => readLog(log).some((m) => m.cmd === 'run'), 20000, 'run 到达 daemon')
+
+    const quit = await sendToSession(meta, 'quit', 8000)
+    assert.notEqual(quit.code, 'SESSION_BUSY', 'quit 不得因独占槽被拒：' + JSON.stringify(quit))
+    assert.equal(quit.ok, true, 'quit 应成功：' + JSON.stringify(quit))
+    assert.equal(quit.closing, true, 'quit 应标记 closing：' + JSON.stringify(quit))
+})
+
+test('CLI run 在 connect 期间 stop：不提交 daemon run，结论不是超时截断', async (t) => {
+    const name = sessionName()
+    const log = stubLogFor(name).path
+    const res = makeRunDir()
+    t.after(async () => { await cleanup(name); try { rmSync(res, { recursive: true, force: true }) } catch { /* ignore */ } })
+
+    /* 起会话时不连设备：connect 发生在这条 run 的 ensureSession 里。 */
+    const started = await spawnCli(
+        ['repl', '--session', name, '--cmd', 'probe', '--json'],
+        log, 20000, { MAAFW_STUB_CONNECT_MS: '2000' },
+    ).done
+    assert.equal(started.code, 0, '会话应起成功：' + started.out)
+
+    const runP = spawnCli(
+        ['run', 'StartUp', '--kind', 'adb', '--target', 'stub', '--resource-dir', res, '--timeout', '500', '--session', name, '--json'],
+        log, 20000,
+    )
+    await waitFor(() => readLog(log).some((m) => m.cmd === 'connect'), 20000, 'connect 到达 daemon')
+    const stopR = await spawnCli(['stop', '--session', name, '--json'], log).done
+    assert.equal(stopR.code, 0, 'stop 应成功：' + stopR.out)
+
+    const runR = await runP.done
+    assert.equal(runR.code, 1, '准备期被停的 run 任务级不成功：' + runR.out)
+    const env = parseJson(runR.out)
+    assert.equal(env.data.record.stopped, true, 'run 回执应标记 stopped：' + runR.out)
+    assert.equal(env.data.record.stopReason, 'run_stop', '手动停必须是 run_stop：' + runR.out)
+    assert.equal(env.data.record.status, null, '任务未启动时 status 为空：' + runR.out)
+    assert.equal(env.data.record.framesCaptured, null, '未进 daemon 不得用 0 冒充累计帧序：' + runR.out)
+    assert.doesNotMatch(runR.out, /超时截断/, '准备期手动停不得说成超时截断：' + runR.out)
+    /* --json 信封不带 human 结论词；机器面认 stopReason。 */
+
+    const cmds = readLog(log).map((m) => m.cmd)
+    const stopAt = cmds.indexOf('run_stop')
+    assert.ok(stopAt >= 0, 'daemon 必须收到 run_stop：' + JSON.stringify(cmds))
+    assert.ok(!cmds.slice(stopAt + 1).includes('run'), 'stop 成功之后不得再提交 run：' + JSON.stringify(cmds))
+})
+
 test('run --timeout 500 由任务时限自停，不被调用等待提前判死', async (t) => {
     const name = sessionName()
     const log = stubLogFor(name).path
@@ -309,6 +426,7 @@ test('run --timeout 500 由任务时限自停，不被调用等待提前判死',
     assert.equal(r.code, 1, '有限任务超时被截断，任务级不成功：' + r.out)
     const env = parseJson(r.out)
     assert.equal(env.data.record.stopped, true)
+    assert.equal(env.data.record.stopReason, 'timeout', '任务时限自停必须是 timeout：' + r.out)
     assert.equal(env.data.record.timeoutMs, 500, '回执应保留实际任务时限 500ms：' + r.out)
     assert.ok(env.data.record.durationMs >= 400, '任务应真的跑满约 500ms 而不是被客户端秒判超时：' + r.out)
 })

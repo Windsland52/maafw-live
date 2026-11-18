@@ -158,6 +158,20 @@ test('L2 出处对热缓存源同样成立（kind 区分，seq 保留）', () =>
  * 非字符串 id（缺字段、拼错的调用方）走「不可复核」而不是 TypeError——
  * 实测来源：真机验收里 derivedFrom.id 为 undefined 时它抛 startsWith，把整条验收打断。
  */
+test('defaultFramesDir 跟随 MAAFW_LIVE_RUN_DIR，与 daemon 写入侧同一 frames/', async () => {
+  const { defaultFramesDir } = await import('../lib/runtime/keyframes.js')
+  const { defaultRunDir } = await import('../lib/client/daemon.js')
+  const prev = process.env.MAAFW_LIVE_RUN_DIR
+  try {
+    process.env.MAAFW_LIVE_RUN_DIR = path.join(os.tmpdir(), 'maafw-frames-iso')
+    assert.equal(defaultFramesDir(), path.join(defaultRunDir(), 'frames'))
+    assert.equal(defaultFramesDir(), path.join(process.env.MAAFW_LIVE_RUN_DIR, 'frames'))
+  } finally {
+    if (prev === undefined) delete process.env.MAAFW_LIVE_RUN_DIR
+    else process.env.MAAFW_LIVE_RUN_DIR = prev
+  }
+})
+
 test('resolveFrame：非字符串 id 报 missing 而不是抛异常', async () => {
   const { resolveFrame } = await import('../lib/runtime/keyframes.js')
   const L = library()

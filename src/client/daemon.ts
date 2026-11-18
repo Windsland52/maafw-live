@@ -100,7 +100,7 @@ export interface DaemonClient {
 }
 
 export interface SpawnOptions {
-  /** 预览帧与临时产物的目录；默认 ~/.maafw-live */
+  /** 预览帧与临时产物的目录；默认 `MAAFW_LIVE_RUN_DIR`，否则 ~/.maafw-live */
   runDir?: string
   /** 显式 daemon 路径；默认包内 lib/daemon/framed.mjs，可用 MAA_DAEMON 覆盖 */
   daemonPath?: string
@@ -113,8 +113,10 @@ export interface SpawnOptions {
 const CAP = { frames: 2000, events: 2000, logs: 400 }
 const DEFAULT_TIMEOUT = 30000
 
+/** daemon 预览 / 临时产物目录：`MAAFW_LIVE_RUN_DIR` 覆盖默认 `~/.maafw-live`（测试与验收必须覆盖）。 */
 export function defaultRunDir(): string {
-  return join(homedir(), '.maafw-live')
+  const override = process.env.MAAFW_LIVE_RUN_DIR
+  return override && override !== '' ? override : join(homedir(), '.maafw-live')
 }
 
 /** 定位 daemon 脚本：显式参数 → MAA_DAEMON → 包内 lib/daemon/framed.mjs。 */

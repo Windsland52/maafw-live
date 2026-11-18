@@ -14,6 +14,7 @@ import readline from 'node:readline'
 import { appendFileSync } from 'node:fs'
 
 const LOG = process.env.MAAFW_STUB_LOG
+const CONNECT_MS = Math.max(0, Number(process.env.MAAFW_STUB_CONNECT_MS) || 0)
 const send = (m) => process.stdout.write(JSON.stringify(m) + '\n')
 const log = (m) => { if (LOG) { try { appendFileSync(LOG, JSON.stringify(m) + '\n') } catch { /* ignore */ } } }
 
@@ -43,9 +44,15 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
         kfQuota: 1073741824,
       })
       return
-    case 'connect':
-      sendReply(m.id, { ok: true, session: { kind: 'adb', target: String(m.target ?? 'stub'), resolution: { w: 1280, h: 720 } } })
+    case 'connect': {
+      const reply = { ok: true, session: { kind: 'adb', target: String(m.target ?? 'stub'), resolution: { w: 1280, h: 720 } } }
+      if (CONNECT_MS > 0) {
+        setTimeout(() => sendReply(m.id, reply), CONNECT_MS).unref()
+        return
+      }
+      sendReply(m.id, reply)
       return
+    }
     case 'disconnect':
       sendReply(m.id, { ok: true })
       return
@@ -77,6 +84,7 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
             ok: true,
             record: {
               ok: false, entry: String(m.entry ?? ''), status: 0, stopped: true,
+              stopReason: 'timeout',
               timeoutMs: t, durationMs: Date.now() - pendingRun.startedAt, nodes: [],
               startSeq: null, endSeq: runSeq, framesCaptured: runSeq,
             },
@@ -95,6 +103,7 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
           ok: true,
           record: {
             ok: false, entry: p.entry, status: 0, stopped: true,
+            stopReason: 'run_stop',
             timeoutMs: p.timeoutMs, durationMs: Date.now() - p.startedAt, nodes: [],
             startSeq: null, endSeq: runSeq, framesCaptured: runSeq,
           },

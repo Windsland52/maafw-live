@@ -13,7 +13,8 @@ import assert from 'node:assert/strict'
 import {
   TIMER_MAX_MS, RUN_WAIT_CAP_MS, DEFAULT_FORWARD_WAIT_MS,
   validDurationMs, clampWaitMs, parseTaskTimeoutMs, runCallWaitMs, runSessionWaitMs,
-  recoChildBudgetMs, recoChildBudgetForParent, recoCallWaitMs, forwardWaitForArgv, remainingMs,
+  recoChildBudgetMs, recoChildBudgetForParent, recoCallWaitMs, recoSpawnTimeoutMs,
+  RECO_RESOURCE_MARGIN_MS, forwardWaitForArgv, remainingMs,
 } from '../lib/runtime/budget.js'
 import { __test } from '../src/daemon/framed.mjs'
 
@@ -68,20 +69,20 @@ test('forwardWaitForArgv：run --timeout 0 不再被固定 600s 截断；其它�
     runSessionWaitMs(500, true))
 })
 
-test('reco 预算：父子单调，父层剩余不够时子层不得重新拿满额', () => {
+test('reco 预算：先定本层剩余，再扣准备/收尾；父子不得同减成相等', () => {
   assert.equal(recoChildBudgetMs(1), 90000)
   assert.equal(recoChildBudgetMs(10), 90000)
   assert.equal(recoChildBudgetMs(30), 120000)
   assert.equal(recoChildBudgetMs(-5), 90000)
-  /* 传给 daemon 的预算也必须受父层约束，不只是 waitMs */
-  assert.equal(recoChildBudgetForParent(30, 100_000), 95_000)
-  assert.equal(recoChildBudgetForParent(30, 20_000), 15_000)
+  /* 父层剩余 100s、30 例：等待吃满父层 100s，子预算再扣 20s 余量 → 80s，不再两侧各减变成 95/95 */
+  assert.equal(recoCallWaitMs(30, 100_000), 100_000)
+  assert.equal(recoChildBudgetForParent(30, 100_000), 80_000)
+  assert.equal(recoCallWaitMs(30, 100_000) - recoChildBudgetForParent(30, 100_000), RECO_RESOURCE_MARGIN_MS)
+  assert.equal(recoChildBudgetForParent(30, 20_000), 0)
   assert.equal(recoChildBudgetForParent(30, 4_000), 0)
   assert.equal(recoChildBudgetForParent(30), 120000)
   const wide = recoCallWaitMs(30, 500_000)
   assert.equal(wide, 140000)
-  const tight = recoCallWaitMs(30, 100_000)
-  assert.ok(tight <= 95_000 && tight > 0, '子层等待应小于父层剩余：' + tight)
   assert.equal(recoCallWaitMs(30, 0), 0)
 })
 
@@ -100,4 +101,17 @@ test('remainingMs 用单调时钟，非法输入归零', () => {
   assert.equal(remainingMs(1500, 1000), 500)
   assert.equal(remainingMs(500, 1000), 0)
   assert.equal(remainingMs(NaN, 1000), 0)
+})
+
+test('reco 启动子进程：扣已耗时，不设 1s 地板', () => {
+  assert.equal(recoSpawnTimeoutMs(500, 0), 500)
+  assert.equal(recoSpawnTimeoutMs(1000, 900), 100)
+  assert.equal(recoSpawnTimeoutMs(1000, 1000), 0)
+  assert.equal(recoSpawnTimeoutMs(1000, 1500), 0)
+  assert.equal(recoSpawnTimeoutMs(0, 0), 0)
+  assert.equal(recoSpawnTimeoutMs(-1, 0), 0)
+  for (const [budget, elapsed] of [[500, 0], [50, 0], [120000, 1000], [90000, 20000], [1000, 1000]]) {
+    assert.equal(__test.recoSpawnTimeoutMs(budget, elapsed), recoSpawnTimeoutMs(budget, elapsed),
+      'daemon/TS spawn 超时不一致：budget=' + budget + ' elapsed=' + elapsed)
+  }
 })

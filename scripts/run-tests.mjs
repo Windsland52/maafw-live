@@ -17,7 +17,8 @@
  *   node scripts/run-tests.mjs --group all        # 三组全跑（CI 用这个，覆盖不缩水）
  * 没有该前缀的文件时退出 0（不是错——该组可能只是还没写）。
  */
-import { readdirSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
@@ -47,5 +48,19 @@ if (!files.length) {
   console.error('（无 ' + group + '-*.mjs，跳过）')
   process.exit(0)
 }
-const r = spawnSync(process.execPath, ['--test', ...files], { stdio: 'inherit', cwd: root })
-process.exit(r.status ?? 1)
+const iso = mkdtempSync(join(tmpdir(), 'maafw-test-iso-'))
+mkdirSync(join(iso, 'runs'), { recursive: true })
+mkdirSync(join(iso, 'daemon'), { recursive: true })
+const env = {
+  ...process.env,
+  MAAFW_LIVE_RUNS_DIR: join(iso, 'runs'),
+  MAAFW_LIVE_RUN_DIR: join(iso, 'daemon'),
+  MAAFW_LIVE_NO_UPDATE_CHECK: '1',
+}
+let r
+try {
+  r = spawnSync(process.execPath, ['--test', ...files], { stdio: 'inherit', cwd: root, env })
+} finally {
+  try { rmSync(iso, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) } catch { /* ignore */ }
+}
+process.exit(r?.status ?? 1)

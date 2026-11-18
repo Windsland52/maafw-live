@@ -129,7 +129,7 @@ maa> run T                                    # REPL 行 → tokenize → argv �
    停任务用 `maafw-live stop --session x`。这是"任务属于会话"语义的自然结果。
 2. **watch / wait / screencap / reco --act 等独占命令**：都按 `exclusive` 处理。
    已有独占命令在跑时，后续独占命令**立即**得到 `SESSION_BUSY`（稳定错误码，退出 1），
-   **不再排队到长任务结束才执行**。长任务期间可并行的是 `control`（`stop`）与只读缓存观测
+   **不再排队到长任务结束才执行**。长任务期间可并行的是 `control`（`stop`、REPL `quit` / `exit`）与只读缓存观测
    （不带连接参数的 `frame status` / `frame get`、无 `--watch` 的 `events`、`kf list`/`resolve`、
    REPL 的 `logs` / `stream status` 等）；`--watch` 或带连接参数的观测命令仍是独占。
 3. **异步 `run` 尾巴（post_task 返回后事件后到）**：完成事件仍落会话级 `unclaimed` 队列，
@@ -139,10 +139,19 @@ maa> run T                                    # REPL 行 → tokenize → argv �
 5. **请求隔离与收尾**：每条请求有自己的 socket / 请求 id / 输出缓冲 / 完成状态，回执只回给
    发起它的调用方；调用方超时或断开后命令可自然收尾，但 `exclusive` 槽要等命令真正结束才释放；
    重复 `stop` 幂等，不损坏会话。
-6. **交互式 REPL 的 `run`**：仍按旧 switch 异步提交并立即返回提示符，任务完成行进入
-   `unclaimed`；`--session` / `--cmd` 的 `run` 走 exec，独占槽持有到任务真正结束。
-   因此独占互斥的准确范围是 **exec 请求**；交互式 REPL 里再提交第二个任务时，由 daemon
-   自身的「已有任务在跑」错误兜底。
+6. **交互式 REPL 的 `run`**：仍立即回「已提交」并把完成行进 `unclaimed`；`--session` 的
+   **line** 路径把 `act.run` 的 Promise 交给独占槽——任务未结束前 `click` 等独占命令立即
+   `SESSION_BUSY`。`stop` / `quit` / `exit` / 缓存观测仍可并行。`--session` / `--cmd` 的 exec `run` 同样
+   持有到任务真正结束。交互式本机 stdin REPL（无 `--session`）仍由 daemon 的「已有任务在跑」兜底。
+   `quit` / `exit` 先回 `closing`，约 150ms 后再结束会话进程（含未完成的 occupy），比 `stop` 更彻底；
+   只停任务不停会话仍用 `stop`。停完任务仍占槽时用 `repl --session <name> --session-stop`。
+7. **host 准备期也可停**：命名会话把 `run` 列为 exclusive 之后，真正的 daemon `run` 还要等
+   `ensureSession`（连接 / 项目扫描 / pretask）。独占请求进入时分配 host 取消身份；`stop`
+   记下该身份并 `run_stop`。`ensureSession` 返回后若已被取消，同一条 `run` 不再提交 daemon。
+   下一次 `run` 换新身份，旧 stop 不影响。不靠杀掉设备连接来取消。回执 `stopReason` 区分
+   `timeout`（任务时限自停）与 `run_stop`（调用方停止）；准备期手动停即使 `durationMs` 超过
+   `--timeout` 也是「被停止」，不是「超时截断」。host 未提交 daemon 的回执 `framesCaptured` 为 `null`，
+   不能写 `0` 冒充进程累计帧序。
 
 ## 4. 阶段一调度分类
 
@@ -153,7 +162,7 @@ maa> run T                                    # REPL 行 → tokenize → argv �
 | 类别 | 命令（按解析后的命令 / 子命令） | 行为 | 依据 |
 | --- | --- | --- | --- |
 | `exclusive` | `connect` / `disconnect`、`run`、`screencap`、`wait`、全部输入命令（`click` / `dbclick` / `press` / `swipe` / `key` / `keys` / `scroll` / `move` / `text`，REPL 私有 `touchdown` / `touchmove` / `touchup`）、`reco`（含 `--act`）、`crop`、`annotate`、`color`、`calibrate`、`timing`、`probe` / `device`（设备枚举）、`events --watch`、带连接参数的 `frame status` / `frame get`、`kf promote`、REPL 的 `stream start` / `stream stop`、未知命令与解析失败 | 同一时刻只允许一条；忙时立即回 `SESSION_BUSY`（退出 1，exec 回执同时带 `result.error.code`），不排队 | `Command.sessionAccess` 缺省 `exclusive`；`classifyReplLine` 对未分类 line 也回 `exclusive` |
-| `control` | `stop`（对应 daemon 侧 `run_stop`） | 长 run 期间也走独立通道立即执行，仍用同一会话与控制器，不新建设备连接 | `stopCommand.sessionAccess: 'control'`；REPL line `stop` 同样判 `control` |
+| `control` | `stop`（对应 daemon 侧 `run_stop`）；REPL `quit` / `exit` | 长 run 期间也走独立通道立即执行，仍用同一会话与控制器，不新建设备连接。`quit` / `exit` 收掉会话进程 | `stopCommand.sessionAccess: 'control'`；`classifyReplLine` 把 `stop` / `quit` / `exit` 判为 `control` |
 | `observe` | `frame status`（不带连接参数）、`frame get`（不带连接参数，读已有缓存）、`events`（不带 `--watch` 且不带连接参数）、`kf status`（不带连接参数）/ `kf list` / `kf resolve`；REPL 私有 `logs`、`stream status`、`frame`（REPL 内全部）、`events`、`help`；`--help` | 可与长命令并行；只读缓存，不隐式 `connect`、不 `screencap`、不 `stream_start`；没有缓存时如实返回不可用 | `frameCommand` / `eventsCommand` / `kfCommand` 的 `sessionAccess` 谓词；`classifyReplLine` 按 head / 子命令判定；带连接参数的观测命令可能触发 `ensureSession` 连接，按 `exclusive` |
 
 补充口径：
@@ -179,7 +188,7 @@ maa> run T                                    # REPL 行 → tokenize → argv �
 | --- | --- | --- | --- |
 | `run`（一次性 / `--cmd` 内执行） | `--timeout` 原值；缺省 30s；`>0` 时 daemon 侧最短 500ms；`0` = 不自动 `post_stop` | `min(24h, 任务时限 + 60s 准备 + 15s 收尾)`；`0` → 24h 等待上限 | `runCallWaitMs`、`actions.run`；`timeout=0` 的 24h 只决定调用方等多久，不是任务停止时间 |
 | `run --session`（命名会话转发） | 同上（在会话 daemon 内执行） | `run` 调用等待 + 30s IPC 余量 + 180s 启动预算（首次/重起，或转发 argv 带 `--project`/`--kind` 时会在会话内再走一次 `ensureSession`/pretask）；总上限 2^31−1ms | `runSessionWaitMs`、`forwardWaitForArgv`、`session-forward.ts`；180s = pretask 120s + 60s |
-| `reco`（含候选 / sweep / 多例） | 无任务时限（识别单测是同步工作，由子进程超时约束） | 子进程预算 `min(120s, max(90s, 用例数 × 5s))` + 20s 资源准备余量；父层剩余给定时取 `min(上述, 父剩余 − 5s)` | `recoChildBudgetMs`、`recoCallWaitMs`；`reco_test.budgetMs` 与 daemon 自身 `recoChildBudget` 取较小值 |
+| `reco`（含候选 / sweep / 多例） | 无任务时限（识别单测是同步工作，由子进程超时约束） | 先定本层调用等待 `min(子预算 + 20s, 父层剩余)`，再扣 20s 得到子进程 `budgetMs`。父层剩余 100s、30 例 → 等待 100s、子预算 80s。调用等待短于 20s（含显式较短超时）时子预算为 0，拒绝启动。子进程启动时再扣本请求已耗时，**不设 1s 地板**；耗尽则拒绝启动 | `recoCallWaitMs`、`recoChildBudgetForParent`、`recoSpawnTimeoutMs`；`reco_test.budgetMs` 与 daemon 自身 `recoChildBudget` 取较小值 |
 | 命名会话排队 / 转发 | — | `exclusive` 忙时立即 `SESSION_BUSY`，**不排队**；`control` / `observe` 可并行；首次启动 / 死会话重起最多等 180s 管道就绪；非 `run` 命令转发沿用 600s 保守上限 | `SessionServer.handle` / `rejectBusy`、`SESSION_START_WAIT_MS`、`DEFAULT_FORWARD_WAIT_MS` |
 | `ping`（调用超时后的探活） | — | 3s 探活窗：有应答 → 只失败该次调用（`CALL_TIMEOUT_ALIVE`），保留进程 / 会话 / 缓存；无应答 → 硬杀重启（`CALL_TIMEOUT_RESTARTED`），会话需重新 `connect` | `client/daemon.ts` 的 `probeAlive`、`PING_WAIT_MS` |
 | 收尾 | — | `shutdown` 回执后最多等 1.5s 再硬杀；`run` 的 15s 收尾余量已含在调用等待内 | `CLEANUP_WAIT_MS`、`RUN_WRAPUP_MARGIN_MS` |

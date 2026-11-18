@@ -32,6 +32,7 @@ import { join } from 'node:path'
 import { cliPackage } from '../pkg.js'
 import { EXIT, fail, type CommandResult } from '../protocol.js'
 import { clampWaitMs } from './budget.js'
+import { beginHostRun, endHostRun } from './host-run.js'
 
 /** 会话名白名单：字母数字与 `-` `_`，1..48 字符。要进管道名与文件路径，必须收紧。 */
 export function validSessionName(name: string): boolean {
@@ -135,6 +136,8 @@ export interface ServeReplyInput {
     result?: CommandResult
     /** `quit`/`exit` 之后常驻进程会自行收尾 */
     closing?: boolean
+    /** 回执发出后仍占住 exclusive，直到该 Promise 结束（line `run` 提交后任务仍在跑）。不写入管道。 */
+    occupy?: Promise<unknown>
 }
 
 /**
@@ -158,7 +161,7 @@ export interface SessionServerHandlers {
  * 旧实现只有一个 `current` + 全局 `buffer` + FIFO 队列：`run --timeout 0` 这类长命令
  * 不返回时，后面的 stop 也只能排队——于是"停止"永远要等任务自己结束，等于没有停止通道。
  * 现在按命令与参数分类：
- *   - control（stop）走独立通道，立即执行；
+ *   - control（stop / REPL quit·exit）走独立通道，立即执行；
  *   - observe（缓存帧/事件/状态）并行执行，但只能读缓存、不得隐式连接或起新控制器任务；
  *   - exclusive 忙时明确拒绝（SESSION_BUSY），不排队——排队到前一条结束后才执行，
  *     会让调用方在无人知情时迟到执行一个动作/任务。
@@ -216,15 +219,29 @@ export class SessionServer {
                 /* 调用方可能已断开（超时先走），不影响会话继续 */
             }
         }
-        if (this.exclusive === req) this.exclusive = null
+        /* line `run` 立即回「已提交」，但独占槽要等到任务 Promise 结束才放：
+         * 否则交互式 `repl --session` 的 line 路径会在 daemon 仍在跑时放行 click。 */
+        if (this.exclusive === req) {
+            const occupy = r.occupy
+            const held = req
+            const release = (): void => {
+                if (this.exclusive === held) this.exclusive = null
+                endHostRun(held.hostRunId)
+            }
+            if (occupy) {
+                void Promise.resolve(occupy).finally(release)
+            } else {
+                release()
+            }
+        }
         this.active.delete(req)
     }
 
     /** exclusive 忙时的明确拒绝：不排队、不静默拖到前一条结束再执行。 */
     private rejectBusy(req: ServeRequest, socket: Socket): void {
         const msg = '会话忙：另一条独占命令正在执行（id=' + String(this.exclusive?.id ?? '?') +
-            '）。stop 与缓存观测可并行；其它命令请等它结束或先 stop。'
-        const hint = '先 maafw-live stop --session <name> 停掉在跑任务；观测可试 frame status / events'
+            '）。stop / quit 与缓存观测可并行；其它命令请等它结束或先 stop。'
+        const hint = '先 maafw-live stop --session <name> 停掉在跑任务；仍占槽再用 repl --session <name> --session-stop 收掉会话；观测可试 frame status / events'
         const payload: ServeReply = req.kind === 'exec'
             ? {
                 id: req.id, v: 2, ok: false, code: 'SESSION_BUSY', error: msg,
@@ -255,7 +272,11 @@ export class SessionServer {
             id: req.id, socket, buffer: [], replied: false, closed: false, klass,
         }
         this.active.add(active)
-        if (klass === 'exclusive') this.exclusive = active
+        if (klass === 'exclusive') {
+            this.exclusive = active
+            /* run 在 ensureSession 期间也要能被 stop 取消：身份在独占请求进入时就分配。 */
+            active.hostRunId = beginHostRun()
+        }
         /* 启动横幅给第一条请求；异步尾巴只给 line/exclusive（观测/控制回执不掺旧任务输出） */
         if (this.startup.length) active.buffer.push(...this.startup.splice(0, this.startup.length))
         if (klass === 'exclusive' || (req.kind !== 'exec' && klass !== 'observe')) {
@@ -350,6 +371,8 @@ interface ActiveRequest {
     replied: boolean
     closed: boolean
     klass: SessionRequestClass
+    /** exclusive 请求进入时分配的 host 取消身份；stop 按它取消 ensureSession 之后的提交 */
+    hostRunId?: number
 }
 
 /** 会话请求超时（区别于"会话不可达"）：任务可能仍在常驻进程里跑。 */

@@ -22,10 +22,21 @@ maafw-live 的重要更改记录。格式参考 [Keep a Changelog](https://keepa
 
 ### 变更
 
+- **会话停止覆盖 host 准备与 daemon 执行**：`run` 准备阶段的 `stop` 按本次 `runId` 生效，成功回复后不再
+  `post_task`（回执 `stopped:true`）。命名会话的独占请求进入时分配 host 取消身份，`stop` 同时覆盖
+  host 的 `ensureSession`（连接 / 项目扫描 / pretask）与 daemon 执行：连接返回后同一条 `run` 不再提交；
+  不靠杀掉设备连接实现取消。回执带 `stopReason`（`timeout` / `run_stop`），结论词「超时截断」只认任务时限自停，
+  不把准备期手动停止因 `durationMs ≥ timeoutMs` 误报成超时。host 未提交 daemon 的回执 `framesCaptured` 为 `null`。
+  交互式 `repl --session` 的 line `run` 立即回「已提交」，但独占槽持有到 `act.run` 结束，期间 `click` 等得
+  `SESSION_BUSY`；`stop` / `quit` / `exit` / 缓存观测仍可并行。单测入口、CLI 装配回归与 `accept-workbench`
+  把 `MAAFW_LIVE_RUNS_DIR` / `MAAFW_LIVE_RUN_DIR` 指进临时目录，不修剪用户 `~/.maafw-live/runs`（已有回执不事后删除）。
+  reco 先定本层调用等待再扣 20s 准备/收尾（父层剩余 100s、30 例 → 等待 100s / 子预算 80s）；调用等待短于 20s
+  （含显式较短超时）时子预算为 0，拒绝启动子进程。启动子进程时再扣已耗时且不设 1s 地板。准备阶段 stop 发生在 `setupAgents` 之后时先收 agent 子进程，再销毁尚未 adopt 的 Resource。
+  离线关键帧读侧（`kf resolve` / `crop --from-kf` 等）的缺省库根跟随 `MAAFW_LIVE_RUN_DIR`，与 daemon 写入侧同一 `frames/`。
 - **调用预算与超时语义**：任务时限与调用等待时限分开命名——`run --timeout` 原值只决定 daemon 何时
   `post_stop`（`0` = 不自动停）；客户端等待按任务时限 + 准备 / 收尾余量计算，`run --timeout 0` 的
   24h 是**等待上限**，不是任务停止时间。`run --session` 转发不再被固定 600s 提前截断，首次启动 /
-  死会话重起另加 180s 启动预算。`reco_test` 新增 `budgetMs?`（父层剩余预算，daemon 取自身
+  死会话重起另加 180s 启动预算。`reco_test` 新增 `budgetMs?`（父层扣余量后的子进程预算，daemon 取自身
   `recoChildBudget` 与它的较小值，非法值直接拒绝），reco 子进程预算按用例数在 90s–120s 之间并受
   父层剩余约束；超时后不重放动作、不重跑任务，保留 `stop` / `frame status` / `events` 查询路径。
   `DaemonCallError` 新增稳定错误码 `CALL_TIMEOUT_ALIVE` / `CALL_TIMEOUT_RESTARTED` / `DAEMON_EXIT` /

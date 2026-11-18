@@ -3,11 +3,9 @@
  *
  * 本仓 G21 实测：`{"status":0,"stopped":true,"durationMs":120376}` 被中途误读成"成功完成"——
  * 单看 `status` 分不清「跑满窗口被截断」与「任务自己结束但没成功」，而两者处置完全不同。
- * 判据必须是 **record 自带的 timeoutMs**，不能靠调用方回忆当初给了什么：
- *
- *   durationMs >= timeoutMs 且 stopped → 超时截断（非成功，也非失败）
- *   stopped 但没跑满                    → 被停止（任务自己结束，只是没成功）
- *   没 stopped                          → 失败
+ * 判据必须是 **record.stopReason**（timeout / run_stop）。不能单凭 durationMs >= timeoutMs：
+ * 准备阶段的连接 / 资源加载也计入 durationMs，手动 stop 时总耗时仍可能超过 --timeout。
+ * 旧回执没有 stopReason 时：任务已启动（status 非空）且跑满窗口才算超时截断。
  *
  * 退出码仍按任务级 `record.ok`：截断不给开绿灯（这是"没跑完"，不是"跑完了没成功"）。
  *
@@ -20,6 +18,10 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { runTaskVerdict } from '../lib/runtime/run-verdict.js'
+import {
+    beginHostRun, cancelHostRun, currentHostRunId, endHostRun, hostRunCancelled,
+} from '../lib/runtime/host-run.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CLI = join(HERE, '..', 'bin', 'maafw-live.mjs')
@@ -128,6 +130,34 @@ async function runCli(args, replies) {
 
 const rec = (fields) => ({ run: { record: { entry: 'X', nodes: [], startSeq: 1, endSeq: 2, framesCaptured: 2, ...fields } } })
 
+test('runTaskVerdict：stopReason 优先于 duration≥timeout', () => {
+    assert.equal(runTaskVerdict({ ok: false, stopped: true, stopReason: 'run_stop', timeoutMs: 500, durationMs: 1105, status: null }).kind, 'stopped')
+    assert.equal(runTaskVerdict({ ok: false, stopped: true, stopReason: 'timeout', timeoutMs: 500, durationMs: 500, status: 0 }).kind, 'timeout')
+    assert.equal(runTaskVerdict({ ok: false, stopped: true, timeoutMs: 500, durationMs: 1105, status: null }).kind, 'stopped',
+        '旧回执：任务没启动时不得因 duration≥timeout 说超时')
+    assert.equal(runTaskVerdict({ ok: false, stopped: true, timeoutMs: 2000, durationMs: 2000, status: 0 }).kind, 'timeout',
+        '旧回执：任务已启动且跑满窗口仍是超时截断')
+    assert.equal(runTaskVerdict({ ok: true, stopped: false }).kind, 'ok')
+})
+
+test('host 取消身份：stop 覆盖当前 id，下一次换新 id', () => {
+    endHostRun(currentHostRunId() || undefined)
+    const a = beginHostRun()
+    assert.equal(currentHostRunId(), a)
+    assert.equal(hostRunCancelled(a), false)
+    cancelHostRun(a)
+    assert.equal(hostRunCancelled(a), true)
+    endHostRun(a)
+    const b = beginHostRun()
+    assert.ok(b > a, '下一次 run 必须换新身份')
+    assert.equal(hostRunCancelled(b), false, '旧 stop 不得取消下一次 run')
+    endHostRun(b)
+    cancelHostRun()
+    const c = beginHostRun()
+    assert.equal(hostRunCancelled(c), false, '没有进行中的 run 时 stop 是空操作')
+    endHostRun(c)
+})
+
 test('run 三态：跑满窗口被截断 → 「超时截断」，且不是「完成」', async () => {
     // timeout=2000，durationMs=2000 → 跑满窗口
     const { out } = await runRepl(['run X --resource-dir C:/x --timeout 2000', 'quit'], rec({ ok: false, status: 0, stopped: true, timeoutMs: 2000, durationMs: 2000 }))
@@ -158,6 +188,29 @@ test('run 三态：缺 timeoutMs 时不臆断为截断（旧 daemon 回执兼容
     const { out } = await runRepl(['run X --resource-dir C:/x --timeout 2000', 'quit'], rec({ ok: false, status: 0, stopped: true, durationMs: 2000 }))
     assert.match(out, /被停止/, '缺 timeoutMs 时退到「被停止」而不是臆断截断：' + out)
     assert.doesNotMatch(out, /超时截断/, '没有预算证据就不许说截断：' + out)
+})
+
+test('run 三态：stopReason=run_stop 即使 duration≥timeout 也是被停止', async () => {
+    const { out } = await runRepl(['run X --resource-dir C:/x --timeout 500', 'quit'], rec({
+        ok: false, status: null, stopped: true, stopReason: 'run_stop', timeoutMs: 500, durationMs: 1105,
+    }))
+    assert.match(out, /被停止/, '要给出「被停止」结论词：' + out)
+    assert.doesNotMatch(out, /超时截断/, '手动停不得说成超时截断：' + out)
+})
+
+test('run 三态：缺 stopReason 且 status 空时不臆断超时', async () => {
+    const { out } = await runRepl(['run X --resource-dir C:/x --timeout 500', 'quit'], rec({
+        ok: false, status: null, stopped: true, timeoutMs: 500, durationMs: 1105,
+    }))
+    assert.match(out, /被停止/, '任务没启动时退到「被停止」：' + out)
+    assert.doesNotMatch(out, /超时截断/, 'status 空不得说成超时截断：' + out)
+})
+
+test('run 三态：stopReason=timeout → 超时截断', async () => {
+    const { out } = await runRepl(['run X --resource-dir C:/x --timeout 500', 'quit'], rec({
+        ok: false, status: 0, stopped: true, stopReason: 'timeout', timeoutMs: 500, durationMs: 520,
+    }))
+    assert.match(out, /超时截断/, '任务时限自停仍是超时截断：' + out)
 })
 
 test('一次性 CLI run：同一份三态判据，且截断不给开绿灯（退出码非 0）', async () => {
@@ -214,6 +267,16 @@ test('repl run 回执：失败节点点名 + 全量落盘（落盘目录可配�
     assert.equal(saved.record.nodes.length, 2, '落盘内容含全部节点（不被截断）')
     assert.equal(saved.record.nodes[1].name, 'CCDeploy')
     rmSync(dir, { recursive: true, force: true })
+})
+
+test('一次性 CLI run：准备期手动停不是超时截断', async () => {
+    const { out, code } = await runCli(
+        ['run', '--entry', 'X', '--resource-dir', 'C:/x', '--timeout', '500', '--kind', 'adb', '--target', 'stub'],
+        rec({ ok: false, status: null, stopped: true, stopReason: 'run_stop', timeoutMs: 500, durationMs: 1105 }),
+    )
+    assert.match(out, /被停止/, 'CLI 准备期手动停：' + out)
+    assert.doesNotMatch(out, /超时截断/, 'CLI 不得把手动停说成超时截断：' + out)
+    assert.notEqual(code, 0, '被停止是任务级失败，退出码不得为 0（实际 ' + code + '）')
 })
 
 test('一次性 CLI run：回执同样落盘（同一目录约定，W1 runs 种子不缺半边）', async () => {

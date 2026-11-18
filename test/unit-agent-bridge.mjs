@@ -11,9 +11,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { spawn } from 'node:child_process'
 import { __test } from '../src/daemon/framed.mjs'
 
-const { setupAgents, S } = __test
+const { setupAgents, cleanupAgents, releaseUnadoptedRunResource, S } = __test
 
 /** 假 maa 模块：Client 记录调用序列，connect 前把已注册 sink 存进 calls */
 function fakeMaa(calls) {
@@ -49,8 +50,31 @@ function fakeSpawnFactory(calls) {
 }
 
 async function reset() {
-  /* S.agentBind 会跨用例留着上一次绑定的对象；每个用例开始前置空，避免 reuse 分支 */
+  /* S.agentBind 会跨用例留着上一次绑定的对象；每个用例开始先收再置空，避免 reuse 分支 */
+  await cleanupAgents()
   S.agentBind = null
+}
+
+function pidAlive(pid) {
+  if (!pid) return false
+  try { process.kill(pid, 0); return true } catch { return false }
+}
+
+async function untilDead(pid, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (!pidAlive(pid)) return
+    await new Promise((r) => setTimeout(r, 25))
+  }
+  throw new Error('子进程仍存活 pid=' + pid)
+}
+
+/** 真 node 挂起进程：cleanupAgents 的 taskkill 必须能收到真实 pid。 */
+function lingeringSpawn(calls) {
+  return () => {
+    calls.push(['spawn'])
+    return spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true })
+  }
 }
 
 test('agent 桥接：三个 sink 在 bind_resource 之后、connect 之前注册', async () => {
@@ -125,4 +149,45 @@ test('agent 桥接：interface 声明的固定 identifier 交给 Client 并追�
   assert.equal(r.ok, true)
   const sp = calls.find((c) => c[0] === 'spawn')
   assert.deepEqual(sp[2].slice(-1), ['fixed-ident-1'], 'schema：identifier 用来建 socket，声明了就用声明值')
+})
+
+test('准备阶段 abort：未 adopt 时先收 agent 再 destroy Resource', async (t) => {
+  await reset()
+  const prevRunRes = S.runRes
+  t.after(async () => { await cleanupAgents(); S.runRes = prevRunRes })
+  const calls = []
+  let destroyed = false
+  const fakeRes = { tag: 'new-res', destroy() { destroyed = true; calls.push(['destroy']) } }
+  S.runRes = { tag: 'old-res' }
+  const r = await setupAgents(fakeRes, [{ exec: 'python', args: ['agent/main.py'] }], 'cwd', null,
+    { resource: fakeRes, controller: { tag: 'c' }, tasker: { tag: 't' } },
+    fakeMaa(calls), lingeringSpawn(calls))
+  assert.equal(r.ok, true, JSON.stringify(r))
+  assert.ok(S.agentBind, 'setupAgents 应记下绑定')
+  const pid = S.agentBind.clients[0].child.pid
+  assert.ok(pidAlive(pid), '桥接子进程应还活着')
+  await releaseUnadoptedRunResource(fakeRes)
+  assert.equal(S.agentBind, null, 'abort 必须清掉 agentBind')
+  assert.equal(destroyed, true, '尚未 adopt 的 Resource 必须 destroy')
+  await untilDead(pid)
+})
+
+test('准备阶段 abort：已 adopt 的 Resource 不 destroy，仍收 agent', async (t) => {
+  await reset()
+  const prevRunRes = S.runRes
+  t.after(async () => { await cleanupAgents(); S.runRes = prevRunRes })
+  const calls = []
+  let destroyed = false
+  const fakeRes = { tag: 'adopted', destroy() { destroyed = true } }
+  S.runRes = fakeRes
+  const r = await setupAgents(fakeRes, [{ exec: 'python', args: ['agent/main.py'] }], 'cwd', null,
+    { resource: fakeRes, controller: { tag: 'c' }, tasker: { tag: 't' } },
+    fakeMaa(calls), lingeringSpawn(calls))
+  assert.equal(r.ok, true, JSON.stringify(r))
+  const pid = S.agentBind.clients[0].child.pid
+  assert.ok(pidAlive(pid), '桥接子进程应还活着')
+  await releaseUnadoptedRunResource(fakeRes)
+  assert.equal(S.agentBind, null)
+  assert.equal(destroyed, false, '已 adopt 的 Resource 留给下一轮 adoptRunResource')
+  await untilDead(pid)
 })

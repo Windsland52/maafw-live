@@ -20,6 +20,8 @@ import { ocrModelStatus } from '../runtime/ocr-model.js'
 import { ocrModelName, suggestThreshold } from './reco.js'
 import { ensureSession, SessionError, type SessionOptions, type SessionState } from '../runtime/session.js'
 import { writeRunReceipt } from '../runtime/receipts.js'
+import { cancelHostRun, currentHostRunId, hostRunCancelled } from '../runtime/host-run.js'
+import { runTaskVerdict } from '../runtime/run-verdict.js'
 import {
   ensureSessionDir, pidAlive, readSessionMeta, sendToSession, sendToSessionExec, SessionServer, SessionTimeoutError,
   sessionPipePath, sessionServeLogTail,
@@ -397,6 +399,8 @@ interface ReplRuntime {
   out: (line: string) => void
   state: { session: string; plan: SessionState['plan'] | null }
   remember: (s: SessionState) => void
+  /** 命名会话 line 路径：提交回执可以先走，独占槽等到这个 Promise 结束才放。 */
+  occupyUntil?: (work: Promise<unknown>) => void
 }
 
 async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
@@ -766,7 +770,13 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
                 }, 500)
                 watchTimer.unref()
               }
-              act.run(client, args, timeout)
+              const hostId = currentHostRunId()
+              if (hostId > 0 && hostRunCancelled(hostId)) {
+                if (watchTimer) { clearInterval(watchTimer); watchTimer = null }
+                out('run 完成：任务级 被停止（未成功）')
+                break
+              }
+              const work = act.run(client, hostId > 0 ? { ...args, hostRunId: hostId } : args, timeout)
                 .then((r) => {
                   if (watchTimer) { clearInterval(watchTimer); watchTimer = null }
                   /* 回执不再 short() 截断（0.3.x 实测：截断让 record.nodes[] 在会话里永远不可见，
@@ -774,20 +784,18 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
                    * 首词口径）→ 非 ok 节点点名 → 全量回执落盘给路径。落盘失败不吞结论，退化为完整 JSON。 */
                   const rec = (r as {
                     record?: {
-                      ok?: boolean, stopped?: boolean, timeoutMs?: number, durationMs?: number,
+                      ok?: boolean, stopped?: boolean, stopReason?: string | null,
+                      timeoutMs?: number, durationMs?: number,
                       agent?: { ok?: boolean },
                       nodes?: Array<{ name?: unknown, status?: unknown, ms?: unknown, seq?: unknown }>,
                     }
                   }).record
-                  /* 与一次性 CLI 同一份三态判据：`status:0 + stopped:true` 不是"完成"。
-                   * 判据用 record 自带的 timeoutMs，不靠调用方回忆刚才给了什么。 */
-                  const budget = rec && typeof rec.timeoutMs === 'number' ? rec.timeoutMs : null
-                  const ranFull = rec?.stopped === true && budget !== null && budget > 0
-                    && typeof rec.durationMs === 'number' && rec.durationMs >= budget
+                  /* 与一次性 CLI 同一份三态判据：超时截断只认 stopReason === 'timeout'。 */
+                  const v = runTaskVerdict(rec)
                   const verdict = !rec ? '未知'
-                    : rec.ok ? 'ok'
-                      : ranFull ? '超时截断（非成功，也非失败）'
-                        : rec.stopped === true ? '被停止（未成功）'
+                    : v.kind === 'ok' ? 'ok'
+                      : v.kind === 'timeout' ? '超时截断（非成功，也非失败）'
+                        : v.kind === 'stopped' ? '被停止（未成功）'
                           : 'FAIL'
                   const nodes = rec?.nodes ?? []
                   const okCount = nodes.filter((n) => n.status === 'ok').length
@@ -807,11 +815,15 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
                     : '回执落盘失败，完整内容：' + JSON.stringify(r))
                 })
                 .catch((e) => { if (watchTimer) { clearInterval(watchTimer); watchTimer = null } out('run 失败：' + (e instanceof Error ? e.message : String(e))) })
+              rt.occupyUntil?.(work)
               break
             }
-            case 'stop':
-              out(short(await act.runStop(client)))
+            case 'stop': {
+              const hostRunId = currentHostRunId()
+              cancelHostRun(hostRunId || undefined)
+              out(short(await act.runStop(client, hostRunId > 0 ? { hostRunId } : {})))
               break
+            }
             case 'click': {
               const a = nums(tokens, 1, 2)
               if (!a) { out('用法：click <x> <y>'); break }
@@ -1340,13 +1352,14 @@ export function replToArgv(line: string): string[] | null {
 
 /**
  * REPL 私有命令（走 line 路径）的并发分类。只按**解析后的 head / 子命令**判定：
- * 不做命令名模糊匹配，未知一律独占（保守）。
+ * 不做命令名模糊匹配，未知一律独占（保守）。`stop` / `quit` / `exit` 为 control，
+ * 长 run 占槽时仍可进入；`quit` / `exit` 回执带 `closing` 后结束会话进程。
  */
-function classifyReplLine(line: string): SessionRequestClass {
+export function classifyReplLine(line: string): SessionRequestClass {
   const t = tokenize(line)
   const head = t[0]
   if (!head) return 'exclusive'
-  if (head === 'stop') return 'control'
+  if (head === 'stop' || head === 'quit' || head === 'exit') return 'control'
   if (head === 'help' || head === 'logs' || head === 'events') return 'observe'
   if (head === 'stream') return t[1] === undefined || t[1] === 'status' ? 'observe' : 'exclusive'
   /* REPL 的 frame 全部只读本地事件环或 daemon 缓存，不发新截图/控制器任务 */
@@ -1400,9 +1413,13 @@ async function runSessionServer(name: string, ctx: CommandContext): Promise<Comm
   const server = new SessionServer({
     classify: (req) => classifySessionRequest(req, client),
     onLine: (line, reply, out) => {
-      void runReplLine(line, { client, out, state, remember })
+      let occupy: Promise<unknown> | undefined
+      void runReplLine(line, {
+        client, out, state, remember,
+        occupyUntil: (work) => { occupy = work },
+      })
         .then((step) => {
-          reply({ ok: true, lines: [], ...(step === 'quit' ? { closing: true } : {}) })
+          reply({ ok: true, lines: [], occupy, ...(step === 'quit' ? { closing: true } : {}) })
           if (step === 'quit') {
             /* 收尾延后一拍：先把回执写出去，调用方才能读到"会话已结束"而不是连接被掐 */
             setTimeout(() => {

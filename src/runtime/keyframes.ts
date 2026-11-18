@@ -8,8 +8,8 @@
  */
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { defaultRunDir } from '../client/daemon.js'
 
 export const KF_SCHEMA = 1
 
@@ -38,8 +38,9 @@ export interface KfManifest {
 
 export type KfResolveStatus = 'available' | 'missing' | 'corrupt' | 'unsupported'
 
+/** 缺省库根 = daemon 写入侧：`<runDir>/frames`。`MAAFW_LIVE_RUN_DIR` 覆盖 runDir。 */
 export function defaultFramesDir(): string {
-  return join(homedir(), '.maafw-live', 'frames')
+  return join(defaultRunDir(), 'frames')
 }
 
 /** 读 manifest。坏文件/未知 schema 明确报错，不默认为当前版。 */

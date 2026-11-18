@@ -8,15 +8,17 @@ import { mkdirSync } from 'node:fs'
 import { watchLogs } from '../runtime/log-watch.js'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { defaultRunDir, DaemonCallError } from '../client/daemon.js'
-import { EXIT, fail, type Command, type CommandResult } from '../protocol.js'
+import { EXIT, fail, type Command, type CommandResult, type ExitCode } from '../protocol.js'
 import { parseOptionArgs } from '../option-args.js'
 import * as act from '../runtime/actions.js'
 import { withDaemon } from '../runtime/actions.js'
-import { describeSession, ensureSession, SessionError, type SessionOptions } from '../runtime/session.js'
+import { describeSession, ensureSession, SessionError, type SessionOptions, type SessionState } from '../runtime/session.js'
 import { writeRunReceipt } from '../runtime/receipts.js'
 import { pruneDir } from '../runtime/prune.js'
 import { installRunSignalGuard } from '../runtime/signal-guard.js'
 import { parseTaskTimeoutMs } from '../runtime/budget.js'
+import { beginHostRun, cancelHostRun, currentHostRunId, endHostRun, hostRunCancelled } from '../runtime/host-run.js'
+import { runTaskVerdict } from '../runtime/run-verdict.js'
 
 /** 连接类选项：凡是要设备的命令都接受同一组，保证"怎么连"只有一套说法。 */
 export const CONNECT_OPTIONS = {
@@ -112,6 +114,63 @@ export function daemonFail(e: unknown, hint?: string): CommandResult {
     return fail('DAEMON_ERROR', msg, hint ?? 'daemon 脚本缺失：检查 npm 安装是否完整', EXIT.ENV)
   }
   return fail('DAEMON_ERROR', msg, hint ?? '用 maafw-live probe 检查运行时；连接类错误先 maafw-live device 看有没有设备', EXIT.FAIL)
+}
+
+function runHumanVerdict(
+  rec: { ok?: boolean; stopped?: boolean; stopReason?: string | null; timeoutMs?: number; durationMs?: number; status?: unknown },
+  interrupted: ExitCode | 0,
+): string {
+  if (interrupted) {
+    return interrupted === EXIT.SIGINT ? '被 Ctrl-C 中断（SIGINT）' : '被终止信号中断（SIGTERM）'
+  }
+  const v = runTaskVerdict(rec)
+  if (v.kind === 'ok') return '完成'
+  if (v.kind === 'timeout') return '超时截断（非成功，也非失败：任务没跑完就被 post_stop 了）'
+  if (v.kind === 'stopped') return '被停止（run_stop / 任务自身请求 post_stop，未成功）'
+  return '失败'
+}
+
+/** host 准备阶段已被 stop：不向 daemon 提交这次 run。 */
+function stoppedBeforeSubmitResult(opts: {
+  session: SessionState
+  verbose: boolean
+  entry: string
+  timeoutMs: number
+  durationMs: number
+  interrupted: ExitCode | 0
+  extraWarns: string[]
+}): CommandResult {
+  const rec = {
+    ok: false,
+    entry: opts.entry,
+    status: null as null,
+    stopped: true,
+    stopReason: 'run_stop',
+    timeoutMs: opts.timeoutMs,
+    durationMs: opts.durationMs,
+    startSeq: null as null,
+    endSeq: null as null,
+    /* 尚未进入 daemon：不能写 0 冒充进程累计帧序 */
+    framesCaptured: null as null,
+    nodes: [] as Array<{ name: string; status: string; ms: number }>,
+  }
+  const r = { ok: true, record: rec }
+  const receipt = writeRunReceipt(r, opts.entry)
+  const human = [
+    ...describeSession(opts.session, opts.verbose),
+    '任务 ' + opts.entry + '：' + runHumanVerdict(rec, opts.interrupted) +
+      '（status=null，' + String(opts.durationMs) + 'ms' +
+      (opts.timeoutMs > 0 ? ' / timeout=' + String(opts.timeoutMs) + 'ms' : '') + '）',
+  ]
+  if (receipt.path !== undefined) {
+    human.push('  完整回执（含全部节点与 msgs）：' + receipt.path)
+  }
+  return {
+    exitCode: opts.interrupted || EXIT.FAIL,
+    human,
+    data: r,
+    warnings: opts.extraWarns,
+  }
 }
 
 export const probeCommand: Command = {
@@ -558,199 +617,216 @@ export const runCommand: Command = {
       return fail('BAD_ARGUMENTS', '--timeout 必须是有限非负毫秒数（NaN / 负值 / 溢出都拒绝）', undefined, EXIT.USAGE)
     }
     const presetName = typeof ctx.values.preset === 'string' ? ctx.values.preset : null
-  const parsedOptions = parseOptionArgs(ctx.values.option)
-  if (parsedOptions.error) {
-    return fail('BAD_ARGUMENTS', parsedOptions.error, '例：--option taskOpt=b  --option 章节数.章节号=4', EXIT.USAGE)
-  }
-  const { cases: optionCases, fields: optionFields } = parsedOptions
-  /* run 是"启动工作"类命令：pretask 要跑（P0-2——观测/输入类命令不跑，run 保留）。
-   * --no-pretask 显式关。 */
-  if (o.pretask === undefined) o.pretask = true
-  /* pretask 在连接之前就跑，所以按次取值必须在 ensureSession 之前挂进 SessionOptions——
-   * 否则同一次 run 里 pretask 的末位 JSON 与 pipeline_override 用的不是同一份取值。 */
-  if (Object.keys(optionCases).length) o.optionCases = optionCases
-  if (Object.keys(optionFields).length) o.optionFields = optionFields
+    const parsedOptions = parseOptionArgs(ctx.values.option)
+    if (parsedOptions.error) {
+      return fail('BAD_ARGUMENTS', parsedOptions.error, '例：--option taskOpt=b  --option 章节数.章节号=4', EXIT.USAGE)
+    }
+    const { cases: optionCases, fields: optionFields } = parsedOptions
+    /* run 是"启动工作"类命令：pretask 要跑（P0-2——观测/输入类命令不跑，run 保留）。
+     * --no-pretask 显式关。 */
+    if (o.pretask === undefined) o.pretask = true
+    /* pretask 在连接之前就跑，所以按次取值必须在 ensureSession 之前挂进 SessionOptions——
+     * 否则同一次 run 里 pretask 的末位 JSON 与 pipeline_override 用的不是同一份取值。 */
+    if (Object.keys(optionCases).length) o.optionCases = optionCases
+    if (Object.keys(optionFields).length) o.optionFields = optionFields
 
     try {
       return await withDaemon(ctx, async (client) => {
-        const s = await ensureSession(client, o)
-        let args: Record<string, unknown>
-        let resolvedEntry: string = entry
+        /* 命名会话的 exclusive 请求进入时已 beginHostRun；一次性 CLI 在这里分配。
+         * stop 取消这份身份后，ensureSession 返回不得再提交同一次 act.run。 */
+        const inherited = currentHostRunId()
+        const hostId = inherited > 0 ? inherited : beginHostRun()
+        const startedAt = Date.now()
         let extraWarns: string[] = []
-        let appliedLines: string[] = []
-        if (o.project) {
-          /* 入口解析 / task 适用性 / 四级 override / agent 桥接只有一份实现：
-           * REPL `run` 调的是同一个 prepareProjectRun，不再各长一套规则。 */
-          const prep = act.prepareProjectRun({
-            project: s.plan!,
-            entry,
-            presetName,
-            override,
-            ...(Object.keys(optionCases).length ? { optionCases } : {}),
-            ...(Object.keys(optionFields).length ? { optionFields } : {}),
-          })
-          if (!prep.ok) return fail(prep.code, prep.error, prep.hint, EXIT.FINDINGS)
-          args = prep.args
-          resolvedEntry = prep.entry
-          extraWarns = prep.warns
-          appliedLines = prep.applied
-        } else {
-          args = { resourceDir, entry, override, timeoutMs }
-          /* bundle 模式不载入 interface，preset 没有可应用的四级链——静默丢参数会让调用方
-           * 以为 P1 已生效；与 REPL 同一句警告。 */
-          if (presetName) extraWarns.push('--resource-dir 是 bundle 模式：--preset ' + presetName + ' 不生效（不叠 interface 四级 override）')
-          if (Object.keys(optionCases).length || Object.keys(optionFields).length) {
-            extraWarns.push('--resource-dir 是 bundle 模式：--option 不生效（取值只作用于 interface 的 option 链与模板替换）')
-          }
-        }
-        /* 运行期日志跟随：run 会阻塞到任务结束，期间帧流/事件都不可用（框架占住控制器），
-         * 唯一还在更新的只有项目 agent 自己写的日志。给了 --watch 就在这里边跑边推。 */
-        const watchRaw = ctx.values.watch
-        const watchEntries = (Array.isArray(watchRaw) ? watchRaw : watchRaw === undefined ? [] : [watchRaw])
-          .filter((x): x is string => typeof x === 'string' && x.length > 0)
-          .map((x) => (isAbsolute(x) ? x : resolve(ctx.cwd, x)))
-        const watchInterval = Number(ctx.values['watch-interval'] ?? 2000)
-        /* include/exclude 正则：编译失败直接报 BAD_ARGUMENTS，不静默当无过滤跑 */
-        const watchInclude = (Array.isArray(ctx.values['watch-include']) ? ctx.values['watch-include'] : ctx.values['watch-include'] === undefined ? [] : [ctx.values['watch-include']])
-          .filter((x): x is string => typeof x === 'string')
-        const watchExclude = (Array.isArray(ctx.values['watch-exclude']) ? ctx.values['watch-exclude'] : ctx.values['watch-exclude'] === undefined ? [] : [ctx.values['watch-exclude']])
-          .filter((x): x is string => typeof x === 'string')
-        let includeRes: RegExp[] | undefined
-        let excludeRes: RegExp[] | undefined
+        const sigGuard = installRunSignalGuard(() => {
+          cancelHostRun(hostId)
+          return act.runStop(client, { hostRunId: hostId }).then(() => undefined)
+        })
+        const aborted = (): boolean => hostRunCancelled(hostId) || !!sigGuard.code
         try {
-          includeRes = watchInclude.length ? watchInclude.map((r) => new RegExp(r)) : undefined
-          excludeRes = watchExclude.length ? watchExclude.map((r) => new RegExp(r)) : undefined
-        } catch (e) {
-          return fail('BAD_ARGUMENTS', '--watch-include/--watch-exclude 不是合法正则：' + String((e as Error).message), undefined, EXIT.USAGE)
-        }
-        const watcher = watchEntries.length
-          ? watchLogs(
-              { entries: watchEntries, intervalMs: Number.isFinite(watchInterval) ? watchInterval : 2000, include: includeRes, exclude: excludeRes },
-              (lines) => {
-                /* 直写 stdout：--json 模式下也会混进人类可读行，所以下面的信封里另给 watch 统计，
-                 * 并在 --json 时把人类行改走 stderr（stdout 只留信封）。 */
-                const sink = ctx.flags.json ? process.stderr : process.stdout
-                for (const l of lines) sink.write('[watch] ' + l + '\n')
-              },
-            )
-          : null
-        /* 信号处理（审计 #6）：Ctrl-C / kill 时不许让 daemon 里的任务裸跑——向 daemon 发
-         * run_stop（post_stop），run 回执照常落盘，退出码区分「我停的」与「它坏的」：
-         * SIGINT=130 / SIGTERM=143（128+signo），任务自身失败仍是 1。
-         * 第二次按信号直接 bail——第一次没杀掉说明 daemon 已不应答，再等没有现场可留。 */
-        /* 信号处理（审计 #6）：Ctrl-C / kill 时不许让 daemon 里的任务裸跑——向 daemon 发
-         * run_stop，run 回执照常落盘，退出码区分「我停的」与「它坏的」（128+signo）。 */
-        /* 信号处理（审计 #6）：Ctrl-C / kill 时不许让 daemon 里的任务裸跑——向 daemon 发
-         * run_stop，run 回执照常落盘，退出码区分「我停的」与「它坏的」（128+signo）。 */
-        const sigGuard = installRunSignalGuard(() => act.runStop(client).then(() => undefined))
-        /* finally 摘钩：act.run 抛错（daemon 死了）也不留监听残留 */
-        const r = await act.run(client, args, timeoutMs).finally(() => sigGuard.restore())
-        const interrupted = sigGuard.code
-        const watchStats = watcher ? watcher.stop() : null
-        if (r.ok === false || !r.record) {
-          /* 调用级失败：任务根本没跑起来（未连接 / 资源缺失 / 已有任务在跑）→ FINDINGS */
+          const s = await ensureSession(client, o)
+          if (aborted()) {
+            return stoppedBeforeSubmitResult({
+              session: s, verbose: ctx.flags.verbose, entry,
+              timeoutMs, durationMs: Date.now() - startedAt,
+              interrupted: sigGuard.code, extraWarns,
+            })
+          }
+          let args: Record<string, unknown>
+          let resolvedEntry: string = entry
+          let appliedLines: string[] = []
+          if (o.project) {
+            /* 入口解析 / task 适用性 / 四级 override / agent 桥接只有一份实现：
+             * REPL `run` 调的是同一个 prepareProjectRun，不再各长一套规则。 */
+            const prep = act.prepareProjectRun({
+              project: s.plan!,
+              entry,
+              presetName,
+              override,
+              ...(Object.keys(optionCases).length ? { optionCases } : {}),
+              ...(Object.keys(optionFields).length ? { optionFields } : {}),
+            })
+            if (!prep.ok) return fail(prep.code, prep.error, prep.hint, EXIT.FINDINGS)
+            args = prep.args
+            resolvedEntry = prep.entry
+            extraWarns = prep.warns
+            appliedLines = prep.applied
+          } else {
+            args = { resourceDir, entry, override, timeoutMs }
+            /* bundle 模式不载入 interface，preset 没有可应用的四级链——静默丢参数会让调用方
+             * 以为 P1 已生效；与 REPL 同一句警告。 */
+            if (presetName) extraWarns.push('--resource-dir 是 bundle 模式：--preset ' + presetName + ' 不生效（不叠 interface 四级 override）')
+            if (Object.keys(optionCases).length || Object.keys(optionFields).length) {
+              extraWarns.push('--resource-dir 是 bundle 模式：--option 不生效（取值只作用于 interface 的 option 链与模板替换）')
+            }
+          }
+          if (aborted()) {
+            return stoppedBeforeSubmitResult({
+              session: s, verbose: ctx.flags.verbose, entry: resolvedEntry,
+              timeoutMs, durationMs: Date.now() - startedAt,
+              interrupted: sigGuard.code, extraWarns,
+            })
+          }
+          /* 运行期日志跟随：run 会阻塞到任务结束，期间帧流/事件都不可用（框架占住控制器），
+           * 唯一还在更新的只有项目 agent 自己写的日志。给了 --watch 就在这里边跑边推。 */
+          const watchRaw = ctx.values.watch
+          const watchEntries = (Array.isArray(watchRaw) ? watchRaw : watchRaw === undefined ? [] : [watchRaw])
+            .filter((x): x is string => typeof x === 'string' && x.length > 0)
+            .map((x) => (isAbsolute(x) ? x : resolve(ctx.cwd, x)))
+          const watchInterval = Number(ctx.values['watch-interval'] ?? 2000)
+          /* include/exclude 正则：编译失败直接报 BAD_ARGUMENTS，不静默当无过滤跑 */
+          const watchInclude = (Array.isArray(ctx.values['watch-include']) ? ctx.values['watch-include'] : ctx.values['watch-include'] === undefined ? [] : [ctx.values['watch-include']])
+            .filter((x): x is string => typeof x === 'string')
+          const watchExclude = (Array.isArray(ctx.values['watch-exclude']) ? ctx.values['watch-exclude'] : ctx.values['watch-exclude'] === undefined ? [] : [ctx.values['watch-exclude']])
+            .filter((x): x is string => typeof x === 'string')
+          let includeRes: RegExp[] | undefined
+          let excludeRes: RegExp[] | undefined
+          try {
+            includeRes = watchInclude.length ? watchInclude.map((r) => new RegExp(r)) : undefined
+            excludeRes = watchExclude.length ? watchExclude.map((r) => new RegExp(r)) : undefined
+          } catch (e) {
+            return fail('BAD_ARGUMENTS', '--watch-include/--watch-exclude 不是合法正则：' + String((e as Error).message), undefined, EXIT.USAGE)
+          }
+          const watcher = watchEntries.length
+            ? watchLogs(
+                { entries: watchEntries, intervalMs: Number.isFinite(watchInterval) ? watchInterval : 2000, include: includeRes, exclude: excludeRes },
+                (lines) => {
+                  /* 直写 stdout：--json 模式下也会混进人类可读行，所以下面的信封里另给 watch 统计，
+                   * 并在 --json 时把人类行改走 stderr（stdout 只留信封）。 */
+                  const sink = ctx.flags.json ? process.stderr : process.stdout
+                  for (const l of lines) sink.write('[watch] ' + l + '\n')
+                },
+              )
+            : null
+          if (aborted()) {
+            if (watcher) watcher.stop()
+            return stoppedBeforeSubmitResult({
+              session: s, verbose: ctx.flags.verbose, entry: resolvedEntry,
+              timeoutMs, durationMs: Date.now() - startedAt,
+              interrupted: sigGuard.code, extraWarns,
+            })
+          }
+          /* Ctrl-C / kill：发 run_stop，回执照常落盘；退出码 128+signo。钩子在 ensureSession
+           * 之前就挂上，准备期中断同样取消这次提交。act.run 抛错也在下面 finally 摘钩。 */
+          const r = await act.run(client, { ...args, hostRunId: hostId }, timeoutMs)
+          const interrupted = sigGuard.code
+          const watchStats = watcher ? watcher.stop() : null
+          if (r.ok === false || !r.record) {
+            /* 调用级失败：任务根本没跑起来（未连接 / 资源缺失 / 已有任务在跑）→ FINDINGS */
+            return {
+              exitCode: EXIT.FINDINGS,
+              human: [...describeSession(s, ctx.flags.verbose), '调用失败：' + String(r.error ?? 'run 未返回记录')],
+              data: r,
+              warnings: [...extraWarns, ...((r.warns as string[] | undefined) ?? [])],
+            }
+          }
+          /* 任务级结果以 record.ok 为准（daemon 外层 ok 只代表调用完成）。
+           * 任务失败退出 FAIL——不能吞成 0，也不占用 FINDINGS（那是调用级失败的语义）。 */
+          const rec = r.record as {
+            ok?: boolean
+            status?: unknown
+            stopped?: boolean
+            stopReason?: string | null
+            timeoutMs?: number
+            durationMs?: number
+            nodes?: Array<{ name: string; status: string; ms: number }>
+            startSeq?: number | null
+            endSeq?: number
+            framesCaptured?: number | null
+            agent?: { ok?: boolean; reused?: boolean; actions?: string[] | null; recognitions?: string[] | null; error?: string }
+            hashCheck?: { resourceName?: string; expected?: string; actual?: string; match?: boolean }
+          }
+          const taskOk = rec.ok === true
+          const nodes = rec.nodes ?? []
+          /* 三态结论词：`status:0 + stopped:true` 单看 status 会被读成"成功完成"。
+           * 超时截断只认 record.stopReason === 'timeout'（或旧回执且任务已启动后跑满窗口）。 */
+          const budget = typeof rec.timeoutMs === 'number' ? rec.timeoutMs : null
+          const verdict = runHumanVerdict(rec, interrupted)
+          const agentLines: string[] = []
+          if (rec.hashCheck?.expected !== undefined) {
+            agentLines.push(rec.hashCheck.match === true
+              ? '  资源完整性：' + String(rec.hashCheck.resourceName) + ' hash 校验通过'
+              : '  资源完整性：' + String(rec.hashCheck.resourceName) + ' hash 不匹配（期望 ' +
+                String(rec.hashCheck.expected) + ' / 实际 ' + String(rec.hashCheck.actual || '?') + '），按 v2.6 语义不阻断')
+          }
+          if (rec.agent) {
+            agentLines.push(rec.agent.ok
+              ? '  agent 已连接' + (rec.agent.reused ? '（复用）' : '') + '：custom action ' +
+                String(rec.agent.actions?.length ?? '?') + ' 个 / recognition ' + String(rec.agent.recognitions?.length ?? '?') + ' 个'
+              : '  agent 连接失败：' + String(rec.agent.error ?? '?'))
+          }
+          const human = [
+            ...describeSession(s, ctx.flags.verbose),
+            '任务 ' + resolvedEntry + '：' + verdict +
+              '（status=' + String(rec.status) + '，' + String(rec.durationMs) + 'ms' +
+              (budget !== null ? ' / timeout=' + String(budget) + 'ms' : '') + '，帧序 ' +
+              String(rec.startSeq) + '..' + String(rec.endSeq) + '）',
+            ...agentLines,
+            ...appliedLines.map((l) => '  override: ' + l),
+            ...nodes.map((n) => '  [' + n.status + '] ' + n.name + '  ' + n.ms + 'ms'),
+          ]
+          if (!taskOk) {
+            human.push('', 'daemon 原生日志尾部：', ...client.logTail(20).map((l) => '  ' + l))
+            /* agent 缺位的失败归因：原生层只会说 Action is null，翻译成可行动的诊断 */
+            if (/Action is null|Recognition is null/.test(client.logTail(40).join('\n'))) {
+              const agents = s.plan?.loaded.agents ?? []
+              human.push('',
+                '诊断：日志出现 Action/Recognition is null —— 节点依赖项目 agent 注册的 custom 回调。' +
+                  (rec.agent?.ok
+                    ? 'agent 已连接但该动作未注册，检查 custom_action 拼写或 agent 版本。'
+                    : agents.length
+                      ? 'agent 连接失败（版本错配？maa-node 与 agent 侧 maa 库须同版本）。'
+                      : '项目未声明 agent，检查节点 custom_action/custom_recognition 拼写。'))
+              extraWarns.push('任务失败疑似缺 agent custom 回调（Action/Recognition is null）')
+            }
+          }
+          if (rec.agent && rec.agent.ok === false) {
+            extraWarns.push('agent 连接失败：' + String(rec.agent.error ?? '?'))
+          }
+          if (watchStats && watchStats.files.length === 0) {
+            extraWarns.push('--watch 没有命中任何文件（' + watchEntries.join(' , ') + '）：检查路径是否存在、日志是否在跑起来之后才创建')
+          }
+          if (watchStats) {
+            human.push('  运行期日志跟随：' + String(watchStats.pushed) + ' 行（来自 ' +
+              String(watchStats.files.length) + ' 个文件）')
+          }
+          /* 回执全量落盘（与 repl 同一助手、同一目录约定）：W1 runs 存储的种子。
+           * 失败只降级为不打路径行，不影响任务结论与退出码。 */
+          const receipt = writeRunReceipt(r, resolvedEntry)
+          if (receipt.path !== undefined) {
+            human.push('  完整回执（含全部节点与 msgs）：' + receipt.path)
+          }
           return {
-            exitCode: EXIT.FINDINGS,
-            human: [...describeSession(s, ctx.flags.verbose), '调用失败：' + String(r.error ?? 'run 未返回记录')],
-            data: r,
+            /* 中断优先于任务结论：退出码讲"我怎么走的"，不讲"任务结果如何"（回执里有）。
+             * 130=SIGINT / 143=SIGTERM，都是 128+signo 惯例。 */
+            exitCode: interrupted || (taskOk ? EXIT.OK : EXIT.FAIL),
+            human,
+            data: watchStats ? { ...(r as object), watch: watchStats } : r,
             warnings: [...extraWarns, ...((r.warns as string[] | undefined) ?? [])],
           }
-        }
-        /* 任务级结果以 record.ok 为准（daemon 外层 ok 只代表调用完成）。
-         * 任务失败退出 FAIL——不能吞成 0，也不占用 FINDINGS（那是调用级失败的语义）。 */
-        const rec = r.record as {
-          ok?: boolean
-          status?: unknown
-          stopped?: boolean
-          timeoutMs?: number
-          durationMs?: number
-          nodes?: Array<{ name: string; status: string; ms: number }>
-          startSeq?: number | null
-          endSeq?: number
-          framesCaptured?: number
-          agent?: { ok?: boolean; reused?: boolean; actions?: string[] | null; recognitions?: string[] | null; error?: string }
-          hashCheck?: { resourceName?: string; expected?: string; actual?: string; match?: boolean }
-        }
-        const taskOk = rec.ok === true
-        const nodes = rec.nodes ?? []
-        /* 三态结论词：`status:0 + stopped:true` 单看 status 会被读成"成功完成"（本仓 G21 实测误读）。
-         * 判据用 record 自带的 timeoutMs，不靠调用方回忆当初给了什么：
-         *   跑满窗口被截断 → 非成功非失败（是"没跑完"，不是"跑完了没成功"）；
-         *   stopped 但没跑满 → 是任务自己结束、只是没成功。
-         * 退出码仍按任务级 record.ok，不给截断开绿灯。 */
-        const budget = typeof rec.timeoutMs === 'number' ? rec.timeoutMs : null
-        const ranFull = rec.stopped === true && budget !== null && budget > 0
-          && typeof rec.durationMs === 'number' && rec.durationMs >= budget
-        const verdict = interrupted
-          ? (interrupted === EXIT.SIGINT ? '被 Ctrl-C 中断（SIGINT）' : '被终止信号中断（SIGTERM）')
-          : taskOk
-            ? '完成'
-            : ranFull
-              ? '超时截断（非成功，也非失败：任务没跑完就被 post_stop 了）'
-              : rec.stopped === true
-                ? '被停止（run_stop / 任务自身请求 post_stop，未成功）'
-                : '失败'
-        const agentLines: string[] = []
-        if (rec.hashCheck?.expected !== undefined) {
-          agentLines.push(rec.hashCheck.match === true
-            ? '  资源完整性：' + String(rec.hashCheck.resourceName) + ' hash 校验通过'
-            : '  资源完整性：' + String(rec.hashCheck.resourceName) + ' hash 不匹配（期望 ' +
-              String(rec.hashCheck.expected) + ' / 实际 ' + String(rec.hashCheck.actual || '?') + '），按 v2.6 语义不阻断')
-        }
-        if (rec.agent) {
-          agentLines.push(rec.agent.ok
-            ? '  agent 已连接' + (rec.agent.reused ? '（复用）' : '') + '：custom action ' +
-              String(rec.agent.actions?.length ?? '?') + ' 个 / recognition ' + String(rec.agent.recognitions?.length ?? '?') + ' 个'
-            : '  agent 连接失败：' + String(rec.agent.error ?? '?'))
-        }
-        const human = [
-          ...describeSession(s, ctx.flags.verbose),
-          '任务 ' + resolvedEntry + '：' + verdict +
-            '（status=' + String(rec.status) + '，' + String(rec.durationMs) + 'ms' +
-            (budget !== null ? ' / timeout=' + String(budget) + 'ms' : '') + '，帧序 ' +
-            String(rec.startSeq) + '..' + String(rec.endSeq) + '）',
-          ...agentLines,
-          ...appliedLines.map((l) => '  override: ' + l),
-          ...nodes.map((n) => '  [' + n.status + '] ' + n.name + '  ' + n.ms + 'ms'),
-        ]
-        if (!taskOk) {
-          human.push('', 'daemon 原生日志尾部：', ...client.logTail(20).map((l) => '  ' + l))
-          /* agent 缺位的失败归因：原生层只会说 Action is null，翻译成可行动的诊断 */
-          if (/Action is null|Recognition is null/.test(client.logTail(40).join('\n'))) {
-            const agents = s.plan?.loaded.agents ?? []
-            human.push('',
-              '诊断：日志出现 Action/Recognition is null —— 节点依赖项目 agent 注册的 custom 回调。' +
-                (rec.agent?.ok
-                  ? 'agent 已连接但该动作未注册，检查 custom_action 拼写或 agent 版本。'
-                  : agents.length
-                    ? 'agent 连接失败（版本错配？maa-node 与 agent 侧 maa 库须同版本）。'
-                    : '项目未声明 agent，检查节点 custom_action/custom_recognition 拼写。'))
-            extraWarns.push('任务失败疑似缺 agent custom 回调（Action/Recognition is null）')
-          }
-        }
-        if (rec.agent && rec.agent.ok === false) {
-          extraWarns.push('agent 连接失败：' + String(rec.agent.error ?? '?'))
-        }
-        if (watchStats && watchStats.files.length === 0) {
-          extraWarns.push('--watch 没有命中任何文件（' + watchEntries.join(' , ') + '）：检查路径是否存在、日志是否在跑起来之后才创建')
-        }
-        if (watchStats) {
-          human.push('  运行期日志跟随：' + String(watchStats.pushed) + ' 行（来自 ' +
-            String(watchStats.files.length) + ' 个文件）')
-        }
-        /* 回执全量落盘（与 repl 同一助手、同一目录约定）：W1 runs 存储的种子。
-         * 失败只降级为不打路径行，不影响任务结论与退出码。 */
-        const receipt = writeRunReceipt(r, resolvedEntry)
-        if (receipt.path !== undefined) {
-          human.push('  完整回执（含全部节点与 msgs）：' + receipt.path)
-        }
-        return {
-          /* 中断优先于任务结论：退出码讲"我怎么走的"，不讲"任务结果如何"（回执里有）。
-           * 130=SIGINT / 143=SIGTERM，都是 128+signo 惯例。 */
-          exitCode: interrupted || (taskOk ? EXIT.OK : EXIT.FAIL),
-          human,
-          data: watchStats ? { ...(r as object), watch: watchStats } : r,
-          warnings: [...extraWarns, ...((r.warns as string[] | undefined) ?? [])],
+        } finally {
+          sigGuard.restore()
+          if (!inherited) endHostRun(hostId)
         }
       })
     } catch (e) {
@@ -781,7 +857,9 @@ export const stopCommand: Command = {
   async run(ctx): Promise<CommandResult> {
     try {
       return await withDaemon(ctx, async (client) => {
-        const r = await act.runStop(client)
+        const hostRunId = currentHostRunId()
+        cancelHostRun(hostRunId || undefined)
+        const r = await act.runStop(client, hostRunId > 0 ? { hostRunId } : {})
         return { exitCode: EXIT.OK, human: ['已请求停止：' + JSON.stringify(r)], data: r }
       })
     } catch (e) {

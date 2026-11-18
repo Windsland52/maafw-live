@@ -252,6 +252,12 @@ const S = {
   quietNow: false, stableCount: 0,
   lastPng: null,
   runActive: false,
+  /* 本次 run 的身份：stop 按 id 生效，覆盖准备阶段。不得在准备结束时无条件清掉停止旗。 */
+  runId: 0,
+  runStopId: 0,
+  /* host 侧 run 身份：命名会话在 ensureSession 期间 stop 会带 hostRunId，
+   * 之后才到达的 cmdRun 按它拒绝提交，不靠杀掉设备连接。 */
+  hostRunStopId: 0,
   /* agent 桥接（PI agent 子进程 ↔ maa.Client）：绑定在某个 Resource 实例上，
    * 同资源 + 同声明集合复用，换资源 / disconnect / shutdown 时清理。 */
   agentBind: null,
@@ -1394,6 +1400,17 @@ async function cleanupAgents() {
   }
 }
 
+/**
+ * 准备阶段 abort：先收本次桥接的 agent 树。尚未 adopt 的 Resource 就地销毁；
+ * 已经 adopt 的（res === S.runRes）留给下一轮 adoptRunResource，避免 tasker 握死句柄。
+ */
+async function releaseUnadoptedRunResource(res) {
+  await cleanupAgents()
+  if (res && res !== S.runRes) {
+    try { res.destroy() } catch (e) { /* ignore */ }
+  }
+}
+
 async function setupAgents(res, decls, cwd, piEnv, sinks, maaMod, spawnFn) {
   const key = JSON.stringify(decls)
   if (S.agentBind && S.agentBind.res === res && S.agentBind.key === key) {
@@ -1543,17 +1560,54 @@ function pickActionBox(m) {
 
 async function cmdRun(args) {
   if (!S.ctrl) return { ok: false, error: '未连接设备（先 maa_connect）' }
-  if (S.runActive) return { ok: false, error: '已有任务在运行（先 maa_run_stop）' }
+  if (S.runActive) return { ok: false, error: '已有任务在运行：先 maa_run_stop；stop 后槽仍不放则重启会话' }
   const resDirs = Array.isArray(args.resourceDirs) && args.resourceDirs.length
     ? args.resourceDirs.map(String)
     : (args.resourceDir ? [String(args.resourceDir)] : [])
   if (!resDirs.length) return { ok: false, error: '缺少 resourceDir（或 resourceDirs 数组）' }
+  /* 准备阶段也占槽、也认 stop：runId 在校验之后立刻分配，stop 按 id 生效。
+   * 不得在准备结束时无条件清掉停止旗，否则「stop 成功回复」之后仍会 post_task。 */
+  const runId = ++S.runId
+  S.runActive = true
+  const rawT = Number(args.timeoutMs)
+  const timeoutMs = rawT === 0 ? 0 : (Number.isFinite(rawT) && rawT > 0 ? Math.max(500, rawT) : 30000)
+  const t0 = Date.now()
+  const hostRunId = Number(args.hostRunId)
+  const hostStopped = () => Number.isFinite(hostRunId) && hostRunId > 0 && S.hostRunStopId >= hostRunId
+  const runStopped = () => hostStopped() || S.runStopId >= runId
+  const stoppedRecord = (retention = { start: null }) => ({
+    ok: true,
+    record: {
+      ok: false,
+      entry: String(args.entry || ''),
+      status: null,
+      stopped: true,
+      stopReason: 'run_stop',
+      timeoutMs,
+      durationMs: Date.now() - t0,
+      baseline: Math.min(S.fullW, S.fullH) || null,
+      space: S.fullW ? { w: S.fullW, h: S.fullH } : null,
+      startSeq: null,
+      endSeq: S.seq,
+      framesCaptured: S.seq,
+      retention,
+      nodes: [],
+      dump: null,
+    },
+  })
+  try {
+  if (runStopped()) return stoppedRecord()
   /* 上一轮的 agent 子进程与 Resource 在这里收掉：走到这行必然没有任务在飞（runActive 守卫），
    * 这一轮也不存在可复用的资源对象。放在参数校验之后——调用参数错了不该把上一份资源也丢掉。 */
   /* 上一轮 agent 子进程先断掉：这一轮会新建 Resource，绑定不可能复用。 */
   await cleanupAgents()
+  if (runStopped()) return stoppedRecord()
   const hashCheck = args.resourceHashCheck && typeof args.resourceHashCheck === 'object' ? args.resourceHashCheck : null
   const res = await buildResource(resDirs, hashCheck)
+  if (runStopped()) {
+    await releaseUnadoptedRunResource(res)
+    return stoppedRecord()
+  }
   /* v2.6 一致性校验：不匹配只警告不阻断（协议原文"不应阻止继续使用"），结果如实进回执与 warns */
   const runWarns = []
   if (hashCheck && hashCheck.expected !== undefined) {
@@ -1579,17 +1633,26 @@ async function cmdRun(args) {
           ...(ag.sinks ? { sinks: ag.sinks } : {}) }
       : { ok: false, error: ag.error }
   }
+  if (runStopped()) {
+    await releaseUnadoptedRunResource(res)
+    return stoppedRecord()
+  }
   tasker.resource = res
   tasker.controller = S.ctrl
   /* 顺序是硬约束：先让 tasker 指向新对象，再销毁上一份。反过来（或加载失败前就销毁）会让还握着
    * 旧句柄的 tasker 拿到已销毁的资源。buildResource 抛错时上一份原样留着。 */
   adoptRunResource(res)
+  if (runStopped()) {
+    await releaseUnadoptedRunResource(res)
+    return stoppedRecord()
+  }
   /* timeoutMs=0：不自动 post_stop，停止权交调用方（LLM 看事件流自行判断 + run_stop）。
    * >0 时沿用超时保护（防 JumpBack 死循环）。300s 硬上限已移除——长任务用 0。 */
-  const rawT = Number(args.timeoutMs)
-  const timeoutMs = rawT === 0 ? 0 : (Number.isFinite(rawT) && rawT > 0 ? Math.max(500, rawT) : 30000)
-  const t0 = Date.now()
   const retention = { start: await captureNow('run-start') }
+  if (runStopped()) {
+    await releaseUnadoptedRunResource(res)
+    return stoppedRecord(retention)
+  }
   const nodes = new Map()   // node_id → {name, start, end, msg, success, seq, reco?, action?, frameSeq?}
   const order = []
   let lastNodeHash = null   // 按节点留帧的去重基准：上一张已留节点帧的 blockHash（新屏才留）
@@ -1684,16 +1747,22 @@ async function cmdRun(args) {
       }
     }
   }
+  if (runStopped()) {
+    await releaseUnadoptedRunResource(res)
+    return stoppedRecord(retention)
+  }
   const s1 = tasker.add_sink((_, m) => onMsg(m))
   const s2 = tasker.add_context_sink((_, m) => onMsg(m))
-  S.runActive = true
   let status = null
   /* stopped 要覆盖两条停止路径：超时保护自停（timeoutMs 分支）与 run_stop 他停。
-   * 后者靠 S.runStopped 旗标——cmdRunStop 先置旗再 post_stop，job.wait 解除后
-   * 这条旗标已经立下；没有它，"run_stop 停的"在回执里会读成"失败"。 */
-  S.runStopped = false
+   * 后者靠 runStopId >= 本次 runId——cmdRunStop 先记 id 再 post_stop。 */
   let stopped = false
+  let timeoutStopped = false
   try {
+    if (runStopped()) {
+      await releaseUnadoptedRunResource(res)
+      return stoppedRecord(retention)
+    }
     const job = tasker.post_task(String(args.entry), args.override || {})
     /* 超时保护：与 wait() 竞速。wait() 内部会泵事件循环（探针实测：节点回调在 wait 期间送达），
      * 因此 setTimeout 分支可在此期间触发并执行 post_stop —— JumpBack 死循环无法挂死 worker。 */
@@ -1706,20 +1775,20 @@ async function cmdRun(args) {
       if (!finished) {
         try { tasker.post_stop() } catch (e) { /* ignore */ }
         stopped = true
+        timeoutStopped = true
         await Promise.race([job.wait().catch(() => null), sleep(1500)])
       }
     } else {
       await job.wait()
     }
     /* run_stop 走并发命令置的旗标：wait 正常解除但其实是"被要求停的" */
-    stopped = stopped || S.runStopped === true
+    stopped = stopped || runStopped()
     status = job.status
   } catch (e) {
     status = -1
     order.push({ id: '-', name: 'exception', start: t0, end: Date.now(), status: 'fail', msgs: [String(e && e.message || e)], seq: S.seq })
   } finally {
     try { tasker.remove_sink(s1); tasker.remove_context_sink(s2) } catch (e) { /* ignore */ }
-    S.runActive = false
   }
   let dump = null
   try { dump = S.ctrl.get_node_data_parsed('node') } catch (e) { /* ignore */ }
@@ -1729,9 +1798,10 @@ async function cmdRun(args) {
     entry: String(args.entry),
     status,
     stopped,
-    /* 本次实际生效的超时预算：回执要能自证"是不是跑满窗口被截断"。
-     * 缺了它，`status:0 + stopped:true` 只能靠人回忆当初给的 --timeout 才分得清
-     * 「跑满窗口」与「自己结束但没成功」——两者都是 stopped:true，而处置完全不同。 */
+    /* 停止原因：timeout = 任务时限到了自己 post_stop；run_stop = 调用方停止。
+     * 调用方停止优先——准备期手动停的 durationMs 也会超过 timeoutMs，不能据此猜超时。 */
+    stopReason: stopped ? (runStopped() ? 'run_stop' : (timeoutStopped ? 'timeout' : 'run_stop')) : null,
+    /* 本次实际生效的超时预算：回执要能自证"是不是跑满窗口被截断"。 */
     timeoutMs,
     durationMs: Date.now() - t0,
     /* baseline 落账：节点坐标/识别框所在控制器空间的短边（契约 demo-trace §meta：
@@ -1758,16 +1828,22 @@ async function cmdRun(args) {
     dump: dump ? { taskCount: dump.tasks ? dump.tasks.length : 0, nodes: Object.keys(dump.nodes || {}).length } : null,
   }
   return { ok: true, record: rec, ...(runWarns.length ? { warns: runWarns } : {}) }
+  } finally {
+    S.runActive = false
+  }
 }
 
-async function cmdRunStop() {
-  /* 先立旗标再 post_stop：cmdRun 的 job.wait 解除后靠它把 record.stopped 补上，
-   * 否则"run_stop 停的"会混进"任务失败"。 */
-  S.runStopped = true
+async function cmdRunStop(args = {}) {
+  /* 先记本次 run 的身份再 post_stop：覆盖准备阶段与执行阶段。
+   * hostRunId：host 在 ensureSession 期间发出的停止，cmdRun 尚未分配 runId。
+   * 不在这里清 runActive——槽由 cmdRun 的 finally 释放，避免准备中的 run 被清槽后
+   * 另一条 run 闯进来。 */
+  const hid = Number(args.hostRunId)
+  if (Number.isFinite(hid) && hid > 0) S.hostRunStopId = Math.max(S.hostRunStopId, hid)
+  S.runStopId = S.runId
   if (S.tasker) {
     try { S.tasker.post_stop() } catch (e) { /* ignore */ }
   }
-  S.runActive = false
   return { ok: true }
 }
 
@@ -1924,6 +2000,16 @@ function recoChildBudget(cases) {
   return Math.min(120000, Math.max(90000, n * 5000))
 }
 
+/** 启动子进程前的剩余超时：从已声明预算扣本请求已耗时。不设 1s 地板（与 budget.ts recoSpawnTimeoutMs 对齐）。 */
+function recoSpawnTimeoutMs(budgetMs, elapsedMs = 0) {
+  const budget = Number(budgetMs)
+  if (!Number.isFinite(budget) || budget <= 0) return 0
+  const elapsed = Math.max(0, Number.isFinite(Number(elapsedMs)) ? Math.floor(Number(elapsedMs)) : 0)
+  const rem = Math.floor(budget) - elapsed
+  if (rem <= 0) return 0
+  return Math.min(120000, rem)
+}
+
 /** 父层剩余预算 → 实际子进程预算：取二者较小；非法 budgetMs 返回 null（明确拒绝）。 */
 function recoChildBudgetFromArgs(args, cases) {
   const own = recoChildBudget(cases)
@@ -1936,13 +2022,17 @@ function recoChildBudgetFromArgs(args, cases) {
 /* 识别单测：子进程隔离执行（beta 绑定的 post_recognition 在无效模板上会原生崩溃，
  * 子进程炸掉只损失一次测试，绝不让宿主陪葬）。 */
 function spawnRecoChild(payload, timeoutMs) {
+  const timeout = recoSpawnTimeoutMs(timeoutMs, 0)
+  if (timeout <= 0) {
+    return Promise.resolve({ ok: false, error: '识别子进程超时预算已耗尽' })
+  }
   const script = path.join(path.dirname(fileURLToPath(import.meta.url)), 'reco_child.mjs')
   const file = path.join(os.tmpdir(), 'maa_reco_' + Date.now() + '_' + Math.floor(Math.random() * 1e6) + '.json')
   fs.writeFileSync(file, JSON.stringify(payload), 'utf8')
   const out = file + '.out'
   return new Promise((resolve) => {
     execFile(process.execPath, [script, '--cfg', file, '--out', out],
-      { timeout: Math.min(120000, Math.max(1000, timeoutMs)), windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+      { timeout, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
       (err, stdout) => {
         try { fs.rmSync(file, { force: true }) } catch (e) { /* ignore */ }
         try {
@@ -1976,7 +2066,7 @@ function stripDetail(d) {
 async function recoActTest(args, node, dirs) {
   /* 有任务在飞时不换资源：act 会改写 tasker.resource，等于把正在跑的任务的资源换掉。
    * 这条路径本来也不该在 run 期间用（要真机动作就等任务结束）。 */
-  if (S.runActive) return { ok: false, error: '有任务正在运行：先 maa_run_stop 再跑 --act（改资源会打断在跑的任务）' }
+  if (S.runActive) return { ok: false, error: '有任务正在运行：先 maa_run_stop 再跑 --act（改资源会打断在跑的任务）；stop 后槽仍不放则重启会话' }
   /* 资源链与识别路径同一份：节点里的模板/被引用子节点可能只在 overlay 段里。
    * 同样每次新建，不与会话里任何资源共享（act 会注册/注销 custom action，复用更不可取）。 */
   const res = await buildResource(dirs)
@@ -2043,6 +2133,7 @@ async function recoActTest(args, node, dirs) {
 }
 
 async function cmdRecoTest(args) {
+  const recoStartedAt = Date.now()
   /* 资源链：resourceDirs[] 是 interface.json 的 resource.path[]（+ 控制器 attach_resource_path）
    * 按声明顺序叠加的结果；resourceDir 是单包写法。只有单包时测的就不是项目里那个节点——
    * overlay 段的节点改写、只存在于 overlay 的模板、被 And/Or 按名引用的子节点全会缺。 */
@@ -2141,6 +2232,8 @@ async function cmdRecoTest(args) {
   try {
     const childBudget = recoChildBudgetFromArgs(args, cases.length)
     if (childBudget === null) return { ok: false, error: 'budgetMs 必须是有限正数（≤ 2^31-1）：' + String(args.budgetMs) }
+    const spawnTimeout = recoSpawnTimeoutMs(childBudget, Date.now() - recoStartedAt)
+    if (spawnTimeout <= 0) return { ok: false, error: '识别子进程超时预算已耗尽：准备阶段已用完 budgetMs=' + childBudget }
     r = await spawnRecoChild({
       ...(chain.length ? { resourceDirs: dirs } : { resourceDir: dirs[0] }),
       type: String(args.type || 'TemplateMatch'),
@@ -2148,7 +2241,7 @@ async function cmdRecoTest(args) {
       /* 面板场景：模板由调用方裁好落盘传进来（子进程走 override_image），不写进任何资源目录 */
       ...(args.templateImage ? { templateImage: String(args.templateImage) } : {}),
       ...(node ? { node } : (nodeName ? { nodeName } : { cases })),
-    }, childBudget)
+    }, spawnTimeout)
   } finally {
     /* 子进程已经读完这张图（spawnRecoChild 会等到它退出），此时删除是安全的 */
     if (tempImage) { try { fs.rmSync(tempImage, { force: true }) } catch (e) { /* ignore */ } }
@@ -3691,5 +3784,6 @@ export const __test = {
   readKfCropSource, buildL2Provenance, pickBalancedCandidates, pickNodeName, readRoi,
   l0EvictToBudget, cmdKfPromote, cmdTplCrop, kfUsageBytes, defaultOutFile, eventFrameAnchor, S,
   pickRecoBox, pickActionBox, anchorFromCacheDedup, checkExpect, blockHash, hashStr,
-  setupAgents, buildLinuxConfig, recoChildBudget, recoChildBudgetFromArgs,
+  setupAgents, cleanupAgents, releaseUnadoptedRunResource, buildLinuxConfig, recoChildBudget, recoChildBudgetFromArgs, recoSpawnTimeoutMs,
+  cmdRun, cmdRunStop,
 }

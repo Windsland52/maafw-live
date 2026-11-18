@@ -20,7 +20,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -28,6 +28,10 @@ import { fileURLToPath } from 'node:url'
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CLI = join(HERE, '..', 'bin', 'maafw-live.mjs')
 const STUB = join(HERE, 'fixtures', 'stub-recording-daemon.mjs')
+
+const ISO_ROOT = mkdtempSync(join(tmpdir(), 'maafw-sess-iso-'))
+mkdirSync(join(ISO_ROOT, 'runs'), { recursive: true })
+mkdirSync(join(ISO_ROOT, 'daemon'), { recursive: true })
 
 /** 唯一会话名，避免与真机/其它测试的会话撞名 */
 let seq = 0
@@ -63,6 +67,9 @@ async function runCli(args, logPath, timeoutMs = 30000) {
         env: {
             ...process.env,
             MAA_DAEMON: STUB,
+            MAAFW_LIVE_RUNS_DIR: join(ISO_ROOT, 'runs'),
+            MAAFW_LIVE_RUN_DIR: join(ISO_ROOT, 'daemon'),
+            MAAFW_LIVE_NO_UPDATE_CHECK: '1',
             ...(logPath ? { MAAFW_STUB_LOG: logPath } : { MAAFW_STUB_LOG: join(dir, 'requests.jsonl') }),
         },
         stdio: ['ignore', 'pipe', 'pipe'],

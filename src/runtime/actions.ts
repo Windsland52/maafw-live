@@ -14,7 +14,11 @@ import {
 } from '../interface/index.js'
 import { spawnDaemon, type DaemonClient, type SpawnOptions } from '../client/daemon.js'
 import { buildAgentEnv } from './pi-env.js'
-import { normalizeTaskTimeoutMs, recoChildBudgetForParent, recoCallWaitMs, runCallWaitMs } from './budget.js'
+import {
+  normalizeTaskTimeoutMs, recoCallWaitMs, recoChildBudgetForParent,
+  RECO_RESOURCE_MARGIN_MS, runCallWaitMs, validDurationMs,
+} from './budget.js'
+import { currentHostRunId } from './host-run.js'
 
 /** 设备会话的连接参数（手动路径）。kind/target 之外全部来自 maafw 的控制器能力。
  * playcover/macos 仅 macOS、linux 仅 Linux；device_list 只枚举 adb/win32，
@@ -165,7 +169,10 @@ export const annotate = (c: DaemonClient, args: {
 }) => c.call<Record<string, unknown>>('annotate', args, 120000)
 export const calibrate = (c: DaemonClient, args: { frames?: number; interval?: number } = {}) =>
   c.call<Record<string, unknown>>('calibrate', args, 120000)
-export const runStop = (c: DaemonClient) => c.call<{ ok: boolean }>('run_stop', {}, 10000)
+export const runStop = (c: DaemonClient, args: { hostRunId?: number } = {}) => {
+  const hid = args.hostRunId && args.hostRunId > 0 ? args.hostRunId : currentHostRunId()
+  return c.call<{ ok: boolean }>('run_stop', hid > 0 ? { hostRunId: hid } : {}, 10000)
+}
 export const l0Status = (c: DaemonClient) => c.call<Record<string, unknown>>('l0_status', {}, 10000)
 export const kfPromote = (c: DaemonClient, args: { seq?: number; latest?: boolean; note?: string }) =>
   c.call<Record<string, unknown>>('kf_promote', args, 30000)
@@ -176,7 +183,12 @@ export function run(c: DaemonClient, args: Record<string, unknown>, taskTimeoutM
    * 上限 2^31-1，超限会立即触发，反而误杀。 */
   const t = normalizeTaskTimeoutMs(taskTimeoutMs)
   const wireTask = t === 0 ? 0 : Math.max(500, t)
-  return c.call<Record<string, unknown>>('run', { ...args, timeoutMs: wireTask }, runCallWaitMs(t))
+  const given = Number(args.hostRunId)
+  const hostRunId = Number.isFinite(given) && given > 0 ? given : currentHostRunId()
+  return c.call<Record<string, unknown>>('run', {
+    ...args, timeoutMs: wireTask,
+    ...(hostRunId > 0 ? { hostRunId } : {}),
+  }, runCallWaitMs(t))
 }
 
 export const input = (c: DaemonClient, payload: Record<string, unknown>, timeoutMs = 20000) =>
@@ -213,16 +225,18 @@ export function countRecoCases(args: Record<string, unknown>): number {
   return 1
 }
 
-/** 识别单测。预算按用例数推导；daemon 侧子进程预算取 `budgetMs` 与自身上限的较小值。 */
+/** 识别单测。先定调用等待，再扣准备 / 收尾得到子进程 `budgetMs`；显式 timeoutMs 同步缩减子预算。 */
 export const recoTest = (c: DaemonClient, args: Record<string, unknown>, third: RecoTestOptions | number = {}) => {
   const options: RecoTestOptions = typeof third === 'number' ? { timeoutMs: third } : third
   const cases = options.cases ?? countRecoCases(args)
-  const childBudget = recoChildBudgetForParent(cases, options.parentRemainingMs)
+  const derivedWait = recoCallWaitMs(cases, options.parentRemainingMs)
+  const explicit = options.timeoutMs !== undefined ? validDurationMs(options.timeoutMs) : null
+  const waitMs = explicit !== null ? Math.min(explicit, derivedWait) : derivedWait
+  const childBudget = recoChildBudgetForParent(cases, waitMs)
   if (childBudget <= 0) {
-    throw new Error('父层剩余预算不足：reco 子进程拒绝启动（剩余 ' +
-      String(options.parentRemainingMs) + 'ms，至少需要 5s 回执余量）')
+    throw new Error('识别调用预算不足：子进程拒绝启动（调用等待 ' +
+      String(waitMs) + 'ms，准备/收尾需要 ' + String(RECO_RESOURCE_MARGIN_MS) + 'ms）')
   }
-  const waitMs = options.timeoutMs ?? recoCallWaitMs(cases, options.parentRemainingMs)
   return c.call<Record<string, unknown>>('reco_test', { ...args, budgetMs: childBudget }, waitMs)
 }
 

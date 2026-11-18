@@ -10,7 +10,8 @@
  *  - [9] --json 时 stdout 必须是纯 JSON。ANSI 转义或多余提示混进去会让管道解析失败。
  */
 import { spawnSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -54,8 +55,22 @@ function check(name, cond, detail = '') {
   }
 }
 
+const ISO = mkdtempSync(join(tmpdir(), 'maafw-verify-iso-'))
+mkdirSync(join(ISO, 'runs'), { recursive: true })
+mkdirSync(join(ISO, 'daemon'), { recursive: true })
+const ENV = {
+  ...process.env,
+  MAAFW_LIVE_RUNS_DIR: join(ISO, 'runs'),
+  MAAFW_LIVE_RUN_DIR: join(ISO, 'daemon'),
+  MAAFW_LIVE_NO_UPDATE_CHECK: '1',
+}
+const cleanupIso = () => {
+  try { rmSync(ISO, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) } catch { /* ignore */ }
+}
+process.on('exit', cleanupIso)
+
 function runCli(args) {
-  const r = spawnSync(process.execPath, [BIN, ...args], { encoding: 'utf8' })
+  const r = spawnSync(process.execPath, [BIN, ...args], { encoding: 'utf8', env: ENV })
   return { code: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' }
 }
 
@@ -209,4 +224,5 @@ process.stdout.write('maafw-live CLI 装配级回归\n')
 }
 
 process.stdout.write(`\n${pass} 通过 / ${fail} 失败\n`)
+cleanupIso()
 process.exitCode = fail === 0 ? 0 : 1

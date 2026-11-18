@@ -1,8 +1,7 @@
 # 工作台接入与验收
 
 本文面向要把 maafw-live 接进工作台/插件的开发者，说明两条**已有**接入路径的生命周期、
-订阅/轮询能力和限制，以及一条可复跑的接入验收脚本。设计依据见
-[workbench-readiness-plan.md](workbench-readiness-plan.md) 阶段四；帧层级与留存语义见
+订阅/轮询能力和限制，以及一条可复跑的接入验收脚本。帧层级与留存语义见
 [keyframe-retention-contract-v0.md](keyframe-retention-contract-v0.md)。
 
 第一版只覆盖本机进程接入；**不提供**任意客户端附着到已有 daemon、HTTP/MCP 服务、多客户端
@@ -97,8 +96,10 @@ maafw-live repl --session cc --session-stop     # 收掉会话（进程树）
 - meta 存在但进程已死时，下一条 `--session` 命令会按 meta 里的连接参数**自动重起**；
   不需要/不接受自动重起时先 `--session-stop` 清掉。
 - `--session-stop` 杀掉会话进程树并删除会话目录；会话里的 daemon、帧流、L0 一并消失。
-- 会话的 daemon 使用**默认 runDir**（`~/.maafw-live`），因此会话内 `kf promote` 写的是
-  用户默认关键帧库；验收/测试不应通过调用方会话做升格。
+- 会话的 daemon 使用**默认 runDir**（`MAAFW_LIVE_RUN_DIR`，未设则 `~/.maafw-live`），
+  因此会话内 `kf promote` 写的是该目录下的 `frames/`。离线读侧（`kf list` / `kf resolve`、
+  `crop --from-kf`、`annotate --from-kf`、`reco --kf`）缺省库根也是同一处：`defaultRunDir()/frames`。
+  验收/测试应覆盖 `MAAFW_LIVE_RUN_DIR` / `MAAFW_LIVE_RUNS_DIR`，不要写进用户默认库。
 
 **实际支持的订阅/轮询能力**
 
@@ -111,10 +112,11 @@ maafw-live repl --session cc --session-stop     # 收掉会话（进程树）
 - 阶段一的并发分类（按解析后的命令与参数，不按命令名猜）：
   - `observe`：`frame status`、已有缓存的 `frame get`（不带连接参数）、无 `--watch` 的
     `events`、`kf status/list/resolve`——可在长任务期间并行，但不隐式连接/截图/起流。
-  - `control`：`stop`——独立通道，不等长 `run` 的最终回执。
+  - `control`：`stop`、REPL `quit` / `exit`——独立通道，不等长 `run` 的最终回执。`quit` / `exit` 会收掉会话进程。
   - `exclusive`：`run`、`stream start/stop`、`connect/disconnect`、`input`、`kf promote`、
     `reco --act`、`events --watch`、`wait`、`screencap` 等。已有独占命令在跑时，新独占命令
-    立即返回 `SESSION_BUSY`，**不排队到前一条结束后偷偷执行**。
+    立即返回 `SESSION_BUSY`，**不排队到前一条结束后偷偷执行**。交互式 line `run`
+    仍可立刻回「已提交」，但独占槽持有到任务真正结束。
 
 **限制**
 
@@ -125,8 +127,8 @@ maafw-live repl --session cc --session-stop     # 收掉会话（进程树）
   `repl --session ... --cmd "stream start ..."`。
 - 混版：会话 `meta.cliVersion` 与当前 CLI 不同时只给警告（human 与 `warnings`），不会自动升级
   常驻进程；需要新行为时 `--session-stop` 后重起。
-- CLI 不把 daemon `init.previewPath` 暴露成独立回执；默认 runDir 下预览文件是
-  `~/.maafw-live/preview.png`。要固定证据必须走 `frame get` + `kf promote`，不能读 preview.png。
+- CLI 不把 daemon `init.previewPath` 暴露成独立回执；预览文件在 runDir 下的
+  `preview.png`（`MAAFW_LIVE_RUN_DIR`，未设则 `~/.maafw-live/preview.png`）。要固定证据必须走 `frame get` + `kf promote`，不能读 preview.png。
 
 ## 2. 接入验收脚本
 
@@ -172,7 +174,8 @@ PNG 列表出帧的合成控制器（测试替身）。因此帧环、`preview.p
 - 脚本**自己创建**一条命名会话（唯一名字），在测试专用资源上跑一个只有
   `ColorMatch + DoNothing` 的挂机循环（不做任何输入，不依赖用户游戏状态），证明阶段一：
   长 `run` 期间 `frame status` / `events`（无 watch）/ `kf status` / 已有缓存帧读取都快速返回；
-  `stop` 走独立控制通道快速返回；`run` 回执落账为 `stopped=true`（不是超时截断）。
+  `stop` 走独立控制通道快速返回，覆盖 host 准备（`ensureSession` 连接期间）与 daemon 执行；
+  `run` 回执落账为 `stopped=true`、`stopReason=run_stop`（不是超时截断）。
 - 结束后 `--session-stop` 只收掉脚本自己创建的会话，再删临时 runDir。
 
 **退出码**：`0` 实际执行的段全过（在线段因未给参数而 SKIP 也算 0）；`1` 有检查失败；`2` 参数用法错误。
@@ -180,11 +183,12 @@ PNG 列表出帧的合成控制器（测试替身）。因此帧环、`preview.p
 **清理保证**
 
 - 每次运行在系统临时目录建独立 `runDir`，关键帧库是它的 `frames/` 子目录；退出时递归删除。
-  不写 `~/.maafw-live/frames`，不占用户库配额。
+  不写 `~/.maafw-live/frames`，不占用户库配额。任务回执与会话 daemon 的默认 runDir 走
+  `MAAFW_LIVE_RUNS_DIR` / `MAAFW_LIVE_RUN_DIR` 指进同一临时根，不修剪用户 `~/.maafw-live/runs`。
 - 在线段自建的会话名带进程号+随机后缀，只在 `finally` 里 `--session-stop` 自己的名字。
 - `--session <调用方会话>` 模式**只读**：只做 `--session-status`、`frame status`、
-  `frame get`（输出到临时目录）与默认 preview.png 采样；不 `stream start/stop`、不 `run`、
-  不 `kf promote`，也不停止/删除调用方会话。
+  `frame get`（输出到临时目录）与 preview.png 采样（先 `MAAFW_LIVE_RUN_DIR`，再
+  `~/.maafw-live`）；不 `stream start/stop`、不 `run`、不 `kf promote`，也不停止/删除调用方会话。
 - `--out` 目录由调用方指定，脚本只往里写证据副本与报告，不清理它。
 
 ## 3. 固定帧的工作台规则（必须遵守）
@@ -218,8 +222,9 @@ PNG 列表出帧的合成控制器（测试替身）。因此帧环、`preview.p
   驱动真实 daemon，不等于真机并发与控制器兼容性结论。
 - 命名会话路径没有跨进程推送，只能轮询；也没有为单条会话指定独立 `runDir` 的 CLI 参数，
   会话的 `kf promote` 会写默认库——工作台验收不要走调用方会话做升格。
-- 预览文件路径与内容是实现细节：第一版按默认 `~/.maafw-live/preview.png` 识别会话预览；
-  daemon 的 `init.previewPath` 目前只对自行持有客户端的插件可见。
+- 预览文件路径与内容是实现细节：第一版按 runDir 下的 `preview.png` 识别会话预览
+  （`MAAFW_LIVE_RUN_DIR`，未设则 `~/.maafw-live/preview.png`）；daemon 的
+  `init.previewPath` 目前只对自行持有客户端的插件可见。
 - 任意客户端附着到已有 daemon、跨进程共享同一 daemon、HTTP/MCP、浏览器视频不在第一版范围。
 - `frame_get` 依赖 L0 仍在缓存中；高频画面下滚动窗口很短（实测 10fps 约 1.6 秒），工作台
   应在看到目标帧时立即固定，不能攒到最后。

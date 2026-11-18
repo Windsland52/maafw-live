@@ -11,7 +11,7 @@ import { kfPromote, l0Status, withDaemon } from '../runtime/actions.js'
 import { ensureSession } from '../runtime/session.js'
 import { CONNECT_OPTIONS, daemonFail, hasConnectArgs, sessionOptions } from './runtime.js'
 
-const DIR_HINT = '库根默认 ~/.maafw-live/frames（与 daemon 的 runDir 一致）'
+const DIR_HINT = '库根默认 <runDir>/frames（MAAFW_LIVE_RUN_DIR，未设则 ~/.maafw-live/frames；与 daemon 写入侧一致）'
 
 export const kfCommand: Command = {
   name: 'kf',

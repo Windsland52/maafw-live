@@ -12,12 +12,14 @@
  *    另起一条**脚本自己创建的命名会话**，在测试专用 pipeline（无限 ColorMatch/DoNothing 循环，
  *    不做任何输入）运行期间验证阶段一的缓存观测与 stop 独立通道。
  *
- * 约束（与 docs/workbench-readiness-plan.md 阶段四一致）：
+ * 约束：
  *  - 不默认猜设备地址：不给 --target/--project/--session 就只跑离线段并明确 SKIP 在线段。
  *  - 不改真实项目文件：项目参数只用于只读的控制器规划；裁剪自匹配用脚本自建的临时测试项目。
  *  - 不发业务提交/领取动作：在线段运行的 pipeline 只有 ColorMatch + DoNothing。
  *  - 只清理自建会话/文件/临时库：调用方通过 --session 给的会话只做只读检查，绝不 start/stop
  *    流、不 run、不 promote；默认 ~/.maafw-live 关键帧库不写。临时 runDir 退出即删。
+ *  - 任务回执目录用 MAAFW_LIVE_RUNS_DIR / MAAFW_LIVE_RUN_DIR 指进本次临时根，不修剪
+ *    用户 ~/.maafw-live/runs；`--out` 时把隔离目录里的回执拷进证据。
  *
  * 用法：
  *   node scripts/accept-workbench.mjs                       # 只跑离线，全过退出 0
@@ -1008,26 +1010,51 @@ async function runSessionReadOnly(libs, args, root, outDir, report) {
     check('D3 只读取帧来源是 l0-full（没有重新截图/没有拿最新帧）',
       got.data.source === 'l0-full' && got.data.seq === got.seq, oneLine(got.data))
   }
-  const previewPath = path.join(os.homedir(), '.maafw-live', 'preview.png')
-  const p1 = readIfExists(previewPath)
+  const previewCandidates = []
+  if (process.env.MAAFW_LIVE_RUN_DIR) previewCandidates.push(path.join(process.env.MAAFW_LIVE_RUN_DIR, 'preview.png'))
+  previewCandidates.push(path.join(os.homedir(), '.maafw-live', 'preview.png'))
+  const previewPath = previewCandidates.find((p) => fs.existsSync(p))
+  const p1 = previewPath ? readIfExists(previewPath) : null
   if (p1) {
     await sleep(1200)
     const p2 = readIfExists(previewPath) ?? Buffer.alloc(0)
     evidence.preview = { path: previewPath, mutable: sha(p1) !== sha(p2), hash: sha(p1), laterHash: sha(p2) }
-    note('D4 会话默认预览路径 ' + previewPath + '：' + (evidence.preview.mutable ? '两次采样不同（可变）' : '两次采样相同（静帧或流未运行）'))
+    note('D4 预览路径 ' + previewPath + '：' + (evidence.preview.mutable ? '两次采样不同（可变）' : '两次采样相同（静帧或流未运行）'))
   } else {
-    note('D4 未找到会话默认 preview.png（会话 runDir 可能不是默认 ~/.maafw-live）')
+    note('D4 未找到 preview.png（先看 MAAFW_LIVE_RUN_DIR，再看 ~/.maafw-live；已有会话的 runDir 可能在别处）')
   }
   report.session = evidence
 }
 
 /* ────────────────────────── 证据留存 / 汇总 ────────────────────────── */
 
+function jsonNames(dir) {
+  if (!dir || !fs.existsSync(dir)) return []
+  return fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort()
+}
+
+function fileSha(p) {
+  return createHash('sha256').update(fs.readFileSync(p)).digest('hex')
+}
+
+/** 只认「本次隔离目录里的回执也出现在用户默认 runs」为泄漏。并发其它进程改用户目录不算失败。 */
+function leakedUserRuns(userDir, isoDir) {
+  const iso = jsonNames(isoDir)
+  const user = jsonNames(userDir)
+  const byName = iso.filter((f) => user.includes(f))
+  const isoHash = new Set(iso.map((f) => fileSha(path.join(isoDir, f))))
+  const byHash = user.filter((f) => {
+    try { return isoHash.has(fileSha(path.join(userDir, f))) } catch { return false }
+  })
+  return { byName, byHash }
+}
+
 function copyEvidence(outDir, report) {
   const out = { dir: outDir, files: [] }
   const copy = (src, name) => {
     if (!src || !fs.existsSync(src)) return
     const dst = path.join(outDir, name)
+    fs.mkdirSync(path.dirname(dst), { recursive: true })
     if (path.resolve(src) === path.resolve(dst)) return
     fs.copyFileSync(src, dst)
     out.files.push(dst)
@@ -1043,6 +1070,12 @@ function copyEvidence(outDir, report) {
     if (section.crop) {
       copy(section.crop.out, tag + '-crop.png')
       copy(section.crop.provPath, tag + '-crop.png.prov.json')
+    }
+  }
+  const runsDir = process.env.MAAFW_LIVE_RUNS_DIR
+  if (runsDir && fs.existsSync(runsDir)) {
+    for (const f of fs.readdirSync(runsDir).filter((n) => n.endsWith('.json'))) {
+      copy(path.join(runsDir, f), path.join('runs', f))
     }
   }
   return out
@@ -1117,6 +1150,17 @@ export async function main(argv = process.argv.slice(2)) {
   const keepOut = parsed.args.out ? path.resolve(parsed.args.out) : null
   const outDir = keepOut ?? path.join(root, 'out')
   fs.mkdirSync(outDir, { recursive: true })
+  const isoRuns = path.join(root, 'runs')
+  const isoRun = path.join(root, 'daemon-home')
+  fs.mkdirSync(isoRuns, { recursive: true })
+  fs.mkdirSync(isoRun, { recursive: true })
+  const prevRuns = process.env.MAAFW_LIVE_RUNS_DIR
+  const prevRun = process.env.MAAFW_LIVE_RUN_DIR
+  const prevNoUpdate = process.env.MAAFW_LIVE_NO_UPDATE_CHECK
+  process.env.MAAFW_LIVE_RUNS_DIR = isoRuns
+  process.env.MAAFW_LIVE_RUN_DIR = isoRun
+  process.env.MAAFW_LIVE_NO_UPDATE_CHECK = prevNoUpdate || '1'
+  const userRunsDir = path.join(os.homedir(), '.maafw-live', 'runs')
   const report = {
     schema: 1,
     script: 'accept-workbench',
@@ -1139,6 +1183,10 @@ export async function main(argv = process.argv.slice(2)) {
       note('未给 --target/--project/--session：按要求只跑离线，不猜设备地址。')
       note('要跑真机验收：node scripts/accept-workbench.mjs --target <adb地址>')
     }
+    const leaked = leakedUserRuns(userRunsDir, isoRuns)
+    check('未把本次回执写进用户默认 ~/.maafw-live/runs（MAAFW_LIVE_RUNS_DIR 隔离）',
+      leaked.byName.length === 0 && leaked.byHash.length === 0,
+      { leakedNames: leaked.byName, leakedHash: leaked.byHash, iso: isoRuns })
     report.ok = fail === 0
     report.evidence = copyEvidence(outDir, report)
     const reportPath = writeReport(outDir, report)
@@ -1147,6 +1195,12 @@ export async function main(argv = process.argv.slice(2)) {
   } catch (e) {
     check('脚本执行未抛出未处理异常', false, String(e?.stack ?? e))
   } finally {
+    if (prevRuns === undefined) delete process.env.MAAFW_LIVE_RUNS_DIR
+    else process.env.MAAFW_LIVE_RUNS_DIR = prevRuns
+    if (prevRun === undefined) delete process.env.MAAFW_LIVE_RUN_DIR
+    else process.env.MAAFW_LIVE_RUN_DIR = prevRun
+    if (prevNoUpdate === undefined) delete process.env.MAAFW_LIVE_NO_UPDATE_CHECK
+    else process.env.MAAFW_LIVE_NO_UPDATE_CHECK = prevNoUpdate
     /* 只清理本次脚本自建的临时根目录；--out 是调用方指定目录，不动。 */
     try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) } catch { /* ignore */ }
   }
