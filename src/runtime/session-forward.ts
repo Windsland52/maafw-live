@@ -13,8 +13,8 @@
  */
 import { cliPackage } from '../pkg.js'
 import {
-  pidAlive, readSessionMeta, sendToSessionExec, sessionServeLogTail, SessionTimeoutError,
-  spawnSessionServer, stopSession, waitPipeReady,
+  pidAlive, lookupSession, sendToSessionExec, sessionServeLogTail, SessionTimeoutError,
+  spawnSessionServer, stopSession, validSessionName, waitPipeReady,
 } from './session-ipc.js'
 import { EXIT, fail, type CommandResult } from '../protocol.js'
 import { SESSION_START_WAIT_MS, forwardWaitForArgv } from './budget.js'
@@ -51,8 +51,11 @@ export function sessionVersionWarning(meta: { cliVersion?: string }, name: strin
  * 转发一条命令到命名会话。返回的 CommandResult 就当作本命令的结果——
  * 调用方（index.ts）直接 emit，不再二次加工。
  */
-export async function forwardToSession(name: string, argv: string[]): Promise<CommandResult> {
-  let meta = readSessionMeta(name)
+export async function forwardToSession(name: string, argv: string[], cwd?: string): Promise<CommandResult> {
+  if (!validSessionName(name)) return fail('BAD_ARGUMENTS', '会话名只允许字母数字与 - _（1..48 字符）', undefined, EXIT.USAGE)
+  const record = lookupSession(name)
+  if (record.failure) return record.failure
+  let meta = record.meta
   if (!meta) {
     return fail(
       'SESSION_NOT_FOUND',
@@ -65,12 +68,14 @@ export async function forwardToSession(name: string, argv: string[]): Promise<Co
   if (mayStart) {
     /* 死会话自愈：清掉残留后用 meta 里存的连接参数原样重起 */
     const savedArgs = meta.connectArgs
-    stopSession(name)
+    const cleanup = await stopSession(meta)
+    if (cleanup) return cleanup
     meta = spawnSessionServer(name, process.argv[1] ?? '', savedArgs)
     const ready = await waitPipeReady(meta.pipe, SESSION_START_WAIT_MS)
     if (!ready) {
       const tail = sessionServeLogTail(name)
-      stopSession(name)
+      const stopped = await stopSession(meta)
+      if (stopped) return stopped
       return fail(
         'SESSION_NOT_READY',
         `会话 '${name}' 已死且自动重起失败：管道 ${meta.pipe} ${SESSION_START_WAIT_MS}ms 内不可连`,
@@ -81,7 +86,7 @@ export async function forwardToSession(name: string, argv: string[]): Promise<Co
   }
   const waitMs = forwardWaitForArgv(argv, mayStart)
   try {
-    const rep = await sendToSessionExec(meta, argv, waitMs)
+    const rep = await sendToSessionExec(meta, argv, waitMs, cwd)
     if (rep.result) {
       /* rep.lines = 待认领输出（异步收尾、连接横幅）+ 本命令 human。直接当 human 用：
        * 比只看 result.human 多了异步尾巴，与非转发形态观感一致。 */

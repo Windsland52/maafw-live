@@ -27,6 +27,7 @@ import zlib from 'node:zlib'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { performInput } from './input.mjs'
 
 const require = createRequire(import.meta.url)
 /* 子进程模式（host 经 spawn 启动带 --child）：stdin/stdout 走 JSON 行协议；
@@ -657,8 +658,10 @@ async function cmdDisconnect() {
 
 async function cmdScreencap(outFile) {
   if (!S.ctrl) return { ok: false, error: '未连接设备（先 maa_connect）' }
-  const j = S.ctrl.post_screencap()
+  const ctrl = S.ctrl
+  const j = ctrl.post_screencap()
   await j.wait()
+  if (S.ctrl !== ctrl) return { ok: false, error: '截图期间设备连接已改变' }
   const buf = j.get()
   if (!buf || buf.byteLength < 8) return { ok: false, error: '截图为空' }
   const b = Buffer.from(buf)
@@ -742,7 +745,8 @@ function pushFrame(dec, png) {
   S.ring.push(fr)
   if (S.ring.length > S.maxFrames) S.ring.shift()
   S.fullW = dec.w; S.fullH = dec.h
-  const l0 = { seq: fr.seq, t: fr.t, png, w: dec.w, h: dec.h }
+  const session = { daemon: S.daemonId, gen: S.connGen, kind: S.session?.kind ?? null, target: S.session?.target ?? null }
+  const l0 = { seq: fr.seq, t: fr.t, png, w: dec.w, h: dec.h, session }
   S.l0.roll.push(l0)
   if (S.l0.roll.length > S.l0.rollCap) S.l0.roll.splice(0, S.l0.roll.length - S.l0.rollCap)
   l0EvictToBudget()
@@ -794,29 +798,24 @@ function pushFrame(dec, png) {
       pushEvent({ type: 'stable', seq: fr.seq, t: fr.t, diff: Math.round(diff * 1000) / 1000 })
     }
   }
+  return l0
 }
-/**
- * 主动抓一张原图并入观测流（seq 前进、进环、进 L0，可作动作/run 边界锚点）。
- * 采集失败如实上报，绝不阻断调用方的动作——动作结果与留存失败分别报告（契约 §9）。
- */
 /**
  * 动作回执帧落盘：一次性 CLI（daemon 随命令死）也能复核"动作前后画面"——
  * 帧本身是 L0 原图字节，落 runDir/action-frames/（与关键帧库分开：这不是留存证据本体，
  * 是回执附件，不占 kf 配额、不进 manifest）。
- * 同一次 input 的 before/after 用同一对文件名；dir 不存在则跳过（静默降级为无路径回执）。
+ * 用 daemonId、帧号和动作阶段区分文件。写入失败时仍返回帧号。
  */
 function actionFramesRoot() {
   return S.runDir ? path.join(S.runDir, 'action-frames') : null
 }
-function persistActionFrame(seq, source) {
+function persistActionFrame(ent, source) {
   const root = actionFramesRoot()
   if (!root) return null
-  const ent = S.l0.roll.find((e) => e.seq === seq)
-  if (!ent || !ent.png) return null
   try {
     fs.mkdirSync(root, { recursive: true })
-    const file = path.join(root, source + '-seq' + String(seq).padStart(6, '0') + '.png')
-    fs.writeFileSync(file, ent.png)
+    const file = path.join(root, source + '-' + S.daemonId + '-seq' + String(ent.seq).padStart(6, '0') + '.png')
+    fs.writeFileSync(file, ent.png, { flag: 'wx' })
     return file
   } catch (e) { return null }
 }
@@ -824,20 +823,24 @@ function persistActionFrame(seq, source) {
 async function captureNow(source, persist = false) {
   if (!S.ctrl) return { ok: false, error: '未连接设备' }
   try {
-    const j = S.ctrl.post_screencap()
+    const ctrl = S.ctrl
+    const j = ctrl.post_screencap()
     await j.wait()
+    if (ctrl !== S.ctrl) return { ok: false, error: '截图期间设备连接已改变' }
+    if (j.status !== undefined && Number(j.status) !== STATUS.succeeded) {
+      return { ok: false, error: '截图失败，status=' + j.status }
+    }
     const buf = j.get()
     if (!buf || buf.byteLength < 8) return { ok: false, error: '空截图' }
     const b = Buffer.from(buf)
     const dec = pngDecode(b)
-    pushFrame(dec, b)
-    const ent = S.l0.roll[S.l0.roll.length - 1]
+    const ent = pushFrame(dec, b)
     l0AnchorAdd({ ...ent, source }, true)
     const out = { ok: true, seq: ent.seq, t: ent.t, w: ent.w, h: ent.h }
     /* 动作帧持久化：一次性 CLI 下 seq 无消费者（daemon 死后 frame_get 不存），
      * 路径才是回执里能看的东西；常驻会话里多写一份也无害（同字节、幂等文件名）。 */
     if (persist) {
-      const file = persistActionFrame(ent.seq, source)
+      const file = persistActionFrame(ent, source)
       if (file) out.file = file
     }
     return out
@@ -870,8 +873,7 @@ function anchorFromCacheDedup(source, lastHash) {
   const rgb = toRgb(dec)
   const h = blockHash(rgb, dec.w, dec.h)
   if (lastHash && hashDist(lastHash, h) < NODE_FRAME_DEDUP) return { seq: null, skipped: 'same' }
-  pushFrame(dec, b)
-  const ent = S.l0.roll[S.l0.roll.length - 1]
+  const ent = pushFrame(dec, b)
   l0AnchorAdd({ ...ent, source }, true)
   return { seq: ent.seq, hash: h }
 }
@@ -921,15 +923,17 @@ async function streamTick() {
   }
   if (!S.stream) return
   const t0 = Date.now()
+  const ctrl = S.ctrl
   try {
-    const j = S.ctrl.post_screencap()
+    const j = ctrl.post_screencap()
     await j.wait()
+    if (!S.stream || S.ctrl !== ctrl) return
     const buf = j.get()
     if (buf && buf.byteLength > 8) pushFrame(pngDecode(Buffer.from(buf)), Buffer.from(buf))
   } catch (e) {
     send({ kind: 'stream_error', error: String(e && e.message || e) })
   }
-  if (!S.stream) return
+  if (!S.stream || S.ctrl !== ctrl) return
   const elapsed = Date.now() - t0
   const recent = S.ring.slice(-3)
   const quiet = S.quietNow || (recent.length >= 2 && recent.every((r) => r.diff <= S.changeGlobal))
@@ -1110,6 +1114,7 @@ function cmdFrameGet(args) {
       ok: true, path: outFile, bytes: fs.statSync(outFile).size, w: rw, h: rh,
       seq: fr.seq, t: fr.t, diff: fr.diff, ctrlW: fr.fw, ctrlH: fr.fh,
       source: 'l1-ring', sourceResolution: sx,
+      frameHash: hashStr(fr.hash),
       requested: { w, h },
       /* `degraded` 是**相对"调用方要什么"**的判断，不是"分辨率是否小于 1"：
        * 带 roi 且 auto 时，调用方要的是控制器空间的 ROI，退成小图就是真降级（附 warn、判 findings）；
@@ -1342,48 +1347,22 @@ function ensureTasker() {
  * disconnect 会让 uv.exe 自己优雅退出，它的 python 子孙瞬间脱离父链，taskkill /T
  * 再够不到（实测 disconnect 在先必留两个 python 孤儿）。
  *
- * 两刀：① taskkill /T /F 按父链整棵收（够用，但 uv 在 kill 途中重 exec 出的孙级
- * 会漏）；② 用 identifier 扫命令行兜底——agent 树每层 argv 都带同一个
- * identifier（sys.argv[-1]），一次 -like 点名全树，与父子链无关。
- * 第②刀的 $PID 排除自身：否则 -like 会命中这个 powershell 自己的 CommandLine
- * （字面量里带着 ident），自杀在中途把 python 留成孤儿（实测）。POSIX 用
- * detached 进程组（spawn 时 detached:true），负 pid 杀整组。 */
-function killTree(child, ident) {
-  if (!child || !child.pid) return Promise.resolve()
+ * 只处理子进程句柄能确认的进程树。项目可自定义 identifier，同名不能证明归属。 */
+async function killTree(child) {
+  if (!child?.pid) return
   if (process.platform === 'win32') {
-    const root = child.pid
-    /* taskkill /T 收父链 + identifier 兜底：agent 树每层 argv 都带同一个 identifier
-     * （sys.argv[-1]），一次 -like 点名全树，与父子链无关——taskkill 杀 uv.exe 时它
-     * 重 exec 出的孙级会漏，这层兜住。$PID 排除自身：-like 会命中这个 powershell 自己
-     * 的 CommandLine（字面量里带着 ident），自杀在中途把 python 留成孤儿（实测）。 */
-    /* 一刀 taskkill 按父链收 + 一刀 ident sweep 点名全树（agent 每层 argv 带同一个
-     * identifier，与父子链无关——taskkill 杀 uv.exe 时它重 exec 出的中层 venv-python
-     * 会漏，这层兜住）。$PID 排除自身：-like 会命中这个 powershell 自己的 CommandLine
-     * （字面量里带着 ident），自杀在中途把 python 留成孤儿（实测）。两刀都 await：
-     * fire-and-forget 会让 daemon 在 sweep 还没跑完就 exit，python 照样孤儿。 */
-    const sweep = () => new Promise((resolve) => {
-      const like = '%' + String(ident || '').replace(/'/g, '') + '%'
-      const ps =
-        '$self=' + '$PID;' +
-        `Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $self -and $_.CommandLine -and $_.CommandLine -like '${like}' } |` +
-        'ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch {} };' +
-        'try { Stop-Process -Id ' + root + ' -Force -ErrorAction SilentlyContinue } catch {}'
-      try { execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 30000 }, () => resolve()) } catch (e) { resolve() }
-    })
-    const kill = () => new Promise((resolve) => {
-      try {
-        execFile('taskkill', ['/pid', String(root), '/T', '/F'], { timeout: 10000 }, () => resolve())
-      } catch (e) {
-        try { child.kill() } catch (e2) { /* ignore */ }
+    if (child.exitCode != null || child.signalCode != null) return
+    await new Promise((resolve) => {
+      execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { timeout: 8000, windowsHide: true }, (err) => {
+        if (err) { try { child.kill() } catch { /* 已退出 */ } }
         resolve()
-      }
+      })
     })
-    return kill().then(() => sweep())
+    return
   }
   try { process.kill(-child.pid, 'SIGKILL') } catch (e) {
     try { child.kill('SIGKILL') } catch (e2) { /* ignore */ }
   }
-  return Promise.resolve()
 }
 
 async function cleanupAgents() {
@@ -1394,7 +1373,7 @@ async function cleanupAgents() {
     /* 先树杀、后 disconnect：顺序反过来 disconnect 会抢先让 uv.exe 退掉，子孙脱离
      * 父链后 taskkill /T 够不到（实测留两个 python 孤儿）。 */
     try { process.stderr.write('[cleanupAgents] kill ' + (c.child && c.child.pid) + ' ident=' + c.ident + '\n') } catch (e) { /* ignore */ }
-    await killTree(c.child, c.ident)
+    await killTree(c.child)
     try { c.client.disconnect() } catch (e) { /* ignore */ }
     try { c.client.destroy() } catch (e) { /* ignore */ }
   }
@@ -1847,12 +1826,8 @@ async function cmdRunStop(args = {}) {
   return { ok: true }
 }
 
-/* 输入注入：全部经 maafw 控制器（adb/win32 由 maafw 本体选择注入方法），不直接调 adb。
- * 动作边界（前/后）各抓一张原图进 L0 锚区（契约 §1"采得到"）：
- * 采集失败不阻断动作——动作结果与留存失败分别报告（契约 §9）。 */
-/** 帧身份守卫（纯函数，供单测）：核对"现在这帧"与调用方期望的身份。
- * now = S.ring 最新帧（{seq, hash}）；expectSeq 是单调帧号、expectFrame 是 64bit hash 串。
- * 返回 { ok:true } 放行；{ ok:false, error, detail } 拒发（detail 带 expected/actual 进回执）。 */
+/** 检查环中最新帧仍是动作前截图，并按需核对感知哈希。
+ * 此处的帧号来自刚完成的截图。用户指定的历史帧由 cmdInput 单独比较原图。 */
 function checkExpect(now, expectSeqRaw, expectFrameRaw) {
   const expectSeq = expectSeqRaw !== undefined && expectSeqRaw !== null ? Number(expectSeqRaw) : null
   const expectFrame = typeof expectFrameRaw === 'string' && expectFrameRaw ? expectFrameRaw : null
@@ -1860,7 +1835,7 @@ function checkExpect(now, expectSeqRaw, expectFrameRaw) {
   if (!now) return { ok: false, error: '帧身份守卫：取不到当前帧（环形缓冲空），不发输入', detail: {} }
   if (expectSeq !== null && now.seq !== expectSeq) {
     return { ok: false, error: '帧身份守卫不通过：期望 seq=' + expectSeq + '，当前 seq=' + now.seq
-      + '——画面已经变了（' + (now.seq - expectSeq) + ' 帧），不发输入。重看再点。',
+      + '，动作前截图已失效，不发输入。重看再点。',
       detail: { expected: { seq: expectSeq }, actual: { seq: now.seq } } }
   }
   if (expectFrame !== null) {
@@ -1879,112 +1854,42 @@ async function cmdInput(args) {
   const t0 = Date.now()
   const k = String(args.kind || 'click')
   const retention = {}
-  const done = (job) => ({ ok: true, kind: k, ms: Date.now() - t0, retention })
-  retention.before = await captureNow('action-before', true)
-  /* 帧身份守卫：调用方说"我是在看到 seq=N 那帧之后决定要点的"——守卫核对**现在**这帧
-   * 是不是同一帧。不是就不发输入（MPE validateClick 的拒点同义：画面已经变了，按旧画面
-   * 算的坐标点下去就是误触）。seq 是单调计数器、expectFrame 是像素 hash——前者快（同 seq
-   * 必同像素），后者跨 seq 也能核（同一画面重现）。回执里 code 让 CLI 落到 FINDINGS(3)。 */
-  const chk = checkExpect(S.ring[S.ring.length - 1], args.expectSeq, args.expectFrame)
-  if (!chk.ok) return { ok: false, code: 'EXPECT_FAILED', kind: k, error: chk.error, retention, ...chk.detail }
-  let job = null
-  if (k === 'click') {
-    job = S.ctrl.post_click(Number(args.x), Number(args.y), Number(args.contact ?? 0), Number(args.pressure ?? 1))
-  } else if (k === 'dbclick') {
-    /* 双击：两次 click 间隔一拍（控制器消息模型下无原子双击原语） */
-    await S.ctrl.post_click(Number(args.x), Number(args.y)).wait()
-    await sleep(Math.max(20, Number(args.gap ?? 60)))
-    job = S.ctrl.post_click(Number(args.x), Number(args.y))
-  } else if (k === 'press') {
-    /* 长按：touch_down → 保持 → touch_up（保持期不占用事件循环之外的资源） */
-    const contact = Number(args.contact ?? 0)
-    await S.ctrl.post_touch_down(contact, Number(args.x), Number(args.y), Number(args.pressure ?? 1)).wait()
-    await sleep(Math.max(50, Number(args.duration ?? 800)))
-    job = S.ctrl.post_touch_up(contact)
-  } else if (k === 'swipe') {
-    /* `via` 给中途路径点（`[[x,y],...]` 或 `"x,y;x,y"`）：走 touch_down → 逐点 touch_move → touch_up，
-     * 也就是**一条笔画画出折线**。为什么需要：`post_swipe` 只有两个端点，只能画直线；
-     * 而连线/谱曲/拖拽排序这类玩法要求"按住 → 经过若干点 → 抬起"，且**中途不能抬手**
-     * （一旦抬手就是新笔画，很多玩法会把新笔画当成另一次操作或直接忽略）。
-     * 不给 `via` 时走原生 post_swipe（保持旧行为与旧性能）。 */
-    const viaRaw = args.via
-    let via = []
-    if (Array.isArray(viaRaw)) {
-      via = viaRaw.map((p) => (Array.isArray(p) ? [Number(p[0]), Number(p[1])] : null))
-    } else if (typeof viaRaw === 'string' && viaRaw.trim()) {
-      via = viaRaw.split(';').map((s) => s.split(',').map(Number))
-    }
-    if (via.length) {
-      if (via.some((p) => !p || p.length !== 2 || !p.every(Number.isFinite))) {
-        return { ok: false, error: 'via 路径点格式错：要 [[x,y],...] 或 "x,y;x,y"（收到 ' + JSON.stringify(viaRaw) + '）' }
-      }
-      const contact = Number(args.contact ?? 0)
-      const pressure = Number(args.pressure ?? 1)
-      const pts = [[Number(args.x1), Number(args.y1)], ...via, [Number(args.x2), Number(args.y2)]]
-      if (!pts.flat().every(Number.isFinite)) return { ok: false, error: 'swipe 端点或 via 含非数字' }
-      const duration = Math.max(0, Number(args.duration ?? 300))
-      const step = pts.length > 1 ? Math.max(8, Math.round(duration / (pts.length - 1))) : 8
-      await S.ctrl.post_touch_down(contact, pts[0][0], pts[0][1], pressure).wait()
-      for (const p of pts.slice(1)) {
-        await S.ctrl.post_touch_move(contact, p[0], p[1], pressure).wait()
-        await sleep(step)
-      }
-      job = S.ctrl.post_touch_up(contact)
-      /* 与共享尾同一口径：**先 wait 再抓 after**。抓早了可能截在抬手落地之前，
-       * 而手势类动作恰恰要验证"抬手之后画面变成什么样"。 */
-      await job.wait()
-      retention.after = await captureNow('action-after', true)
-      return { ...done(null), path: pts, viaCount: via.length, stepMs: step }
-    }
-    job = S.ctrl.post_swipe(Number(args.x1), Number(args.y1), Number(args.x2), Number(args.y2),
-      Number(args.duration ?? 300), Number(args.contact ?? 0), Number(args.pressure ?? 1))
-  } else if (k === 'touch_move') {
-    /* 裸的移动原语：与 touch_down / touch_up 配对，供调用方自己拼任意手势序列
-     * （跨多个命令维持同一次按压——联系列动作之间不抬手）。 */
-    const contact = Number(args.contact ?? 0)
-    job = S.ctrl.post_touch_move(contact, Number(args.x), Number(args.y), Number(args.pressure ?? 1))
-    await job.wait()
-    retention.after = await captureNow('action-after', true)
-    return done(null)
-  } else if (k === 'touch_down' || k === 'touch_up') {
-    const contact = Number(args.contact ?? 0)
-    job = k === 'touch_down'
-      ? S.ctrl.post_touch_down(contact, Number(args.x), Number(args.y), Number(args.pressure ?? 1))
-      : S.ctrl.post_touch_up(contact)
-    await job.wait()
-    retention.after = await captureNow('action-after', true)
-    return done(null)
-  } else if (k === 'key') {
-    job = S.ctrl.post_click_key(Number(args.code))
-  } else if (k === 'keys') {
-    /* 组合键：全按下再全抬起（按下顺序=给定顺序，抬起反序，模拟真实手型） */
-    const codes = (Array.isArray(args.codes) ? args.codes : String(args.codes ?? '').split(/[+,]/))
-      .map((c) => Number(String(c).trim())).filter((c) => Number.isFinite(c) && c > 0)
-    if (!codes.length) return { ok: false, error: 'keys 需要至少一个键码（数组或逗号/加号分隔）' }
-    const hold = Math.max(20, Number(args.hold ?? 60))
-    for (const c of codes) await S.ctrl.post_key_down(c).wait()
-    await sleep(hold)
-    for (const c of codes.slice().reverse()) await S.ctrl.post_key_up(c).wait()
-    retention.after = await captureNow('action-after', true)
-    return done(null)
-  } else if (k === 'scroll') {
-    /* 滚轮：dx/dy 为格数，建议 120 的倍数（WHEEL_DELTA） */
-    job = S.ctrl.post_scroll(Number(args.dx ?? 0), Number(args.dy ?? 0))
-  } else if (k === 'move') {
-    /* 相对移动（Win32/MacOS；FPS 锁鼠标场景配 mouse_lock_follow） */
-    job = S.ctrl.post_relative_move(Number(args.dx ?? 0), Number(args.dy ?? 0))
-  } else if (k === 'text') {
-    job = S.ctrl.post_input_text(String(args.text ?? ''))
-  } else if (k === 'app') {
-    job = String(args.action) === 'stop'
-      ? S.ctrl.post_stop_app(String(args.intent ?? ''))
-      : S.ctrl.post_start_app(String(args.intent ?? ''))
-  } else {
-    return { ok: false, error: 'unknown input kind: ' + k + '（click|dbclick|press|swipe|key|keys|scroll|move|text|app）' }
+  const ctrl = S.ctrl
+  const gen = S.connGen
+  const seq = args.expectSeq
+  const guarded = seq !== undefined || args.expectFrame !== undefined
+  const refuse = (error, detail = {}) => ({
+    ok: false, code: 'EXPECT_FAILED', kind: k, error: '帧身份守卫：' + error, retention, ...detail,
+  })
+  if (seq !== undefined && (!Number.isSafeInteger(seq) || seq <= 0)) return refuse('expectSeq 必须为正整数')
+  if (args.expectFrame !== undefined && (typeof args.expectFrame !== 'string' || !/^[01]{64}$/.test(args.expectFrame))) {
+    return refuse('expectFrame 必须是 64 位二进制串')
   }
-  await job.wait()
-  retention.after = await captureNow('action-after', true)
-  return done(job)
+  // 在截图推进 seq 或淘汰旧图之前固定引用。小图的 64 位感知哈希不能证明原图像素相同。
+  const observed = seq === undefined ? null : findL0(seq)
+  if (seq !== undefined && (!observed || observed.session?.gen !== gen || observed.session?.daemon !== S.daemonId)) {
+    return refuse('seq=' + seq + ' 的原图已淘汰或不属于当前连接，不发输入', { expected: { seq } })
+  }
+  retention.before = await captureNow('action-before', true)
+  if (ctrl !== S.ctrl || gen !== S.connGen) return refuse('设备连接已改变，不发输入')
+  if (guarded) {
+    const before = retention.before
+    if (!before.ok) return refuse('无法取得当前截图：' + before.error)
+    const chk = checkExpect(S.ring.at(-1), before.seq, args.expectFrame)
+    if (!chk.ok) return { ok: false, code: 'EXPECT_FAILED', kind: k, error: chk.error, retention, ...chk.detail }
+    if (observed) {
+      const current = findL0(before.seq)
+      if (!current || observed.w !== current.w || observed.h !== current.h ||
+          (!observed.png.equals(current.png) && !toRgb(pngDecode(observed.png)).equals(toRgb(pngDecode(current.png))))) {
+        return refuse('画面或尺寸已改变，或原图不可用，不发输入', { expected: { seq }, actual: { seq: before.seq } })
+      }
+    }
+  }
+  const result = await performInput(ctrl, args, STATUS.succeeded)
+  retention.after = ctrl === S.ctrl && gen === S.connGen
+    ? await captureNow('action-after', true)
+    : { ok: false, error: '设备连接已改变' }
+  return { ...result, kind: k, ms: Date.now() - t0, retention }
 }
 
 /**
@@ -2077,7 +1982,8 @@ async function recoActTest(args, node, dirs) {
   adoptRunResource(res)
   const before = await captureNow('action-before', true)
   if (!before.ok) return { ok: false, error: '识别输入抓帧失败：' + before.error }
-  const imgBuf = S.l0.roll[S.l0.roll.length - 1].png
+  const imgBuf = findL0(before.seq)?.png
+  if (!imgBuf) return { ok: false, error: '识别输入原图已淘汰，未执行动作' }
   const image = imgBuf.buffer.slice(imgBuf.byteOffset, imgBuf.byteOffset + imgBuf.byteLength)
   let out = null
   res.register_custom_action('@reco/act', async (self) => {
@@ -2366,21 +2272,30 @@ async function cmdKfPromoteOne(seq, note) {
    * 同秒升格时，两个进程不能各读各的 m.next=N、各写各的 l0/000N.png 后让 manifest
    * 后写者赢——那会让一个已发出的 kf ID 指向另一份像素。拿锁后重读 manifest，
    * 整个 RMW 都在临界区。 */
+  if (!ent.session) return { ok: false, seq, error: '原图缺少捕获时的会话身份，拒绝升格' }
   if (!kfLockAcquire()) {
     return { ok: false, seq, error: '关键帧库写锁拿不到（30s）：另一进程可能在升格/崩溃残留——稍候重试，或查 ' + kfLockPath() }
   }
   let m
   try { m = kfOpen() } catch (e) { kfLockRelease(); return { ok: false, error: '关键帧库不可用：' + String(e && e.message || e), seq } }
-  const sess = S.session || {}
-  const sessionRef = { daemon: S.daemonId, gen: S.connGen, kind: sess.kind ?? null, target: sess.target ?? null }
+  const sessionRef = ent.session
   const sha = createHash('sha256').update(ent.png).digest('hex')
   try {
     /* 幂等：同一捕获（daemon + 代次 + seq）重试返回原对象；内容不符报冲突，不任选一份 */
     const dup = m.frames.find((f) => f.session && f.session.daemon === sessionRef.daemon &&
       Number(f.session.gen) === sessionRef.gen && Number(f.captureSeq) === seq)
     if (dup) {
-      if (dup.sha256 === sha) return { ok: true, idempotent: true, id: dup.id, record: dup, path: kfAbsPath(dup.file), sha256: sha, seq }
-      return { ok: false, seq, error: '同一捕获已有内容不同的记录（' + dup.id + '）：冲突，拒绝改写旧 ID 的含义' }
+      if (dup.sha256 !== sha) return { ok: false, seq, error: '同一捕获已有内容不同的记录（' + dup.id + '）：冲突，拒绝改写旧 ID 的含义' }
+      const file = kfAbsPath(dup.file)
+      try {
+        if (createHash('sha256').update(fs.readFileSync(file)).digest('hex') !== sha) {
+          return { ok: false, seq, id: dup.id, status: 'corrupt', error: '已留存文件 sha256 不匹配：' + dup.id }
+        }
+      } catch (e) {
+        return { ok: false, seq, id: dup.id, status: e.code === 'ENOENT' ? 'missing' : 'corrupt',
+          error: '已留存文件读取失败：' + dup.id + ' ' + e.message }
+      }
+      return { ok: true, idempotent: true, id: dup.id, record: dup, path: file, sha256: sha, seq }
     }
     /* 磁盘配额（契约 §4.1）：幂等重试在上面已返回，走到这里的都是新增字节。
      * 满额拒绝并报告——已升格对象不后台清理，清理由用户决定。 */
@@ -2938,11 +2853,12 @@ async function cmdTplCrop(args) {
   const wantCross = kf ? args.cross === true : args.cross !== false
   if (S.ctrl && wantCross) {
     const fresh = await captureNow('tpl-verify')
-    if (fresh.ok) {
+    const png = fresh.ok && findL0(fresh.seq)?.png
+    if (png) {
       writeCand(cand)
       const frame2 = path.join(os.tmpdir(), 'maa_tpl_frame2_' + Date.now() + '.png')
       try {
-        fs.writeFileSync(frame2, S.l0.roll[S.l0.roll.length - 1].png)
+        fs.writeFileSync(frame2, png)
         const r2 = await spawnRecoChild({
           resourceDir, type: 'TemplateMatch', image: frame2, templateImage: candFile, cases: [{}],
         }, 60000)
@@ -3599,9 +3515,12 @@ async function cmdCalibrate(args) {
   const blockDiffs = []
   const globals = []
   let last = null
+  const ctrl = S.ctrl
   for (let i = 0; i < frames; i++) {
-    const j = S.ctrl.post_screencap()
+    if (ctrl !== S.ctrl) return { ok: false, error: '校准期间设备连接已改变' }
+    const j = ctrl.post_screencap()
     await j.wait()
+    if (ctrl !== S.ctrl) return { ok: false, error: '校准期间设备连接已改变' }
     const buf = j.get()
     if (!buf || buf.byteLength < 8) return { ok: false, error: '第 ' + (i + 1) + ' 帧截图失败' }
     const b = Buffer.from(buf)
@@ -3693,23 +3612,14 @@ const handlers = {
 
 /* 子进程模式：stdin JSON 行协议（每行一条消息）。非 --child（headless 单测 import）不挂监听。 */
 if (CHILD) {
-  /* 兜底回收 agent 子进程：cleanupAgents 正常走 shutdown / run 重入，但 daemon 被 kill、
-   * 崩溃或宿主超时硬杀时没人收——实测会留下成批孤儿 agent 子进程占着设备连接。
-   * exit 里同步走 spawnSync taskkill /T + ident sweep——正常路径走 cleanupAgents
-   * 的完整版，这里是"进程突然死"的防泄漏，不能因为宿主死了就把 agent 树留给系统。 */
+  /* 正常退出走 cleanupAgents，异常退出时仅同步回收仍持有的进程树。 */
   const killAgentChildrenSync = () => {
     const bind = S.agentBind
     if (!bind) return
     for (const c of bind.clients) {
       if (process.platform === 'win32') {
-        const root = c.child && c.child.pid
-        if (!root) continue
-        try { spawnSync('taskkill', ['/pid', String(root), '/T', '/F'], { timeout: 8000 }) } catch (e) { /* ignore */ }
-        if (c.ident) {
-          const like = '%' + String(c.ident).replace(/'/g, '') + '%'
-          const ps = '$self=$PID;Get-CimInstance Win32_Process|Where-Object{$_.ProcessId -ne $self -and $_.CommandLine -and $_.CommandLine -like \'' + like + '\'}|ForEach-Object{try{Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue}catch{}}'
-          try { spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 15000 }) } catch (e) { /* ignore */ }
-        }
+        if (!c.child?.pid || c.child.exitCode != null || c.child.signalCode != null) continue
+        try { spawnSync('taskkill', ['/pid', String(c.child.pid), '/T', '/F'], { timeout: 8000, windowsHide: true }) } catch { /* ignore */ }
       } else {
         try { process.kill(-c.child.pid, 'SIGKILL') } catch (e) { try { c.child.kill('SIGKILL') } catch (e2) { /* ignore */ } }
       }
@@ -3785,5 +3695,5 @@ export const __test = {
   l0EvictToBudget, cmdKfPromote, cmdTplCrop, kfUsageBytes, defaultOutFile, eventFrameAnchor, S,
   pickRecoBox, pickActionBox, anchorFromCacheDedup, checkExpect, blockHash, hashStr,
   setupAgents, cleanupAgents, releaseUnadoptedRunResource, buildLinuxConfig, recoChildBudget, recoChildBudgetFromArgs, recoSpawnTimeoutMs,
-  cmdRun, cmdRunStop,
+  cmdRun, cmdRunStop, cmdInput, cmdScreencap,
 }

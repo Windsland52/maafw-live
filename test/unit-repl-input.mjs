@@ -88,3 +88,20 @@ test('REPL 输入校验：keys 全非法时不发请求；非法 --duration 也�
   assert.equal(requests.filter((r) => r.cmd === 'input').length, 0,
     '这四条都该只报用法、零请求：' + JSON.stringify(requests.filter((r) => r.cmd === 'input')))
 })
+
+test('交互式 click 透传帧身份，显式非法值拒绝下发', async () => {
+  const hash = '01'.repeat(32)
+  const { requests, out } = await runRepl([
+    'click 1 2 --expect-seq 42',
+    'click 3 4 --expect-frame ' + hash,
+    'click 5 6 --expect-seq oops',
+    'click 7 8 --expect-seq 0',
+    'click 9 10 --expect-frame abc',
+    'click 11 12 --expect-frame=',
+    'quit',
+  ])
+  const inputs = requests.filter(r => r.cmd === 'input')
+  assert.equal(inputs.length, 2, out)
+  assert.equal(inputs[0].expectSeq, 42)
+  assert.equal(inputs[1].expectFrame, hash)
+})

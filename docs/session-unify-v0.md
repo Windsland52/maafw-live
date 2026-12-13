@@ -10,8 +10,18 @@
 | --- | --- | --- | --- |
 | L1 客户端注入 | `CommandContext.client`；`withDaemon` 有 client 则借用、不关 | **已实现** | `src/protocol.ts` 的 `CommandContext.client`；`src/runtime/actions.ts` 的 `withDaemon(ctx, …)`；REPL 与 `--session-serve` 启动时各自 `spawnDaemon()` 并注入 |
 | L2 `--session` 全局旗标 + 结构化回执 | `--session <name>` 转发；`ServeReply.result` | **已实现** | `src/index.ts` 在 `dispatchArgv` 前拦截 `--session` 并 `forwardToSession`；`ServeRequest.kind:'exec'` → `ServeReply.result`；`repl --cmd --json` 的 `data.results[]` 带结构化结果 |
-| L3 REPL switch → argv 翻译 | 删掉 REPL 的第二份实现 | **部分实现** | `--cmd` 路径逐条 `replToArgv` → `dispatchArgv`（`connect project` / `connect win32` / `wait stable\|change` / 手势等已翻译）；**交互式 REPL 仍在 `runReplLine` 的旧 switch 上**；`stream` / `logs` 未升格为独立 Command，仍只走 REPL 私有 line 路径 |
+| L3 REPL switch → argv 翻译 | 删掉 REPL 的第二份实现 | **部分实现** | `--cmd` 路径逐条 `replToArgv` → `dispatchArgv`（`connect project` / `connect win32` / `wait stable\|change` / 手势等已翻译）；交互式 `click` 复用 `dispatchArgv`，其余命令多数仍在 `runReplLine` 的 switch 中；`stream` / `logs` 未升格为独立 Command，仍只走 REPL 私有 line 路径 |
 | L4 `requiresSession` 闸门 | 无会话时退 2 + 指路 | **已实现** | `Command.requiresSession`（布尔或按子命令谓词）+ `planDispatch` 闸门：一次性形态（无 client）返回 `SESSION_REQUIRED`（退 2）；REPL / 会话侧有 client，天然放行。`logs` / `stream` 没有独立 Command，不在闸门表内 |
+
+### 连接与回执的边界
+
+- 每个 daemon 客户端保存一份当前连接的项目计划，交互式命令与转发调用共用。
+  `run` 未显式指定连接或资源目录时沿用该计划。断开、重新连接或 daemon 重启会清除旧计划。
+- 转发的 `exec` 请求可带 `cwd` 作为解析基准，缺省使用会话启动目录。分类与执行采用同一基准。
+- 收到完整回执前发生断线，调用方立即报告 `SESSION_IO`，不会自动重放命令。
+- `--session-stop` 先请求 `quit`。需要强制回收时，核对当前记录、目标 PID 的启动命令、
+  会话名与本次启动的随机标识。无法核实时保留记录并报告 `SESSION_STOP_FAILED`。
+  记录损坏时返回 `SESSION_META_INVALID`。
 
 ## 0. 原始动机：三个伤口（设计前状态）
 
@@ -78,7 +88,7 @@ maa> run T                                    # REPL 行 → tokenize → argv �
 ### L3 REPL switch → argv 翻译（消灭第二实现，最大风险层）
 
 **现状：部分实现。** `repl --session --cmd` 的每条命令先 `replToArgv`，能翻译的走
-`dispatchArgv`（与一次性 CLI 同一份实现）；**交互式 REPL 的 `runReplLine` 仍是旧 switch**，
+`dispatchArgv`（与一次性 CLI 同一份实现）；交互式 `click` 也走 `dispatchArgv`，其余命令多数仍使用 `runReplLine` 的 switch，
 所以不能把整份 L3 标为完成。`stream` / `logs` 没有升格为独立 Command，仍是 REPL 私有命令
 （只能在交互式 REPL 或 `--cmd` 的 line 路径使用）。
 
@@ -143,7 +153,7 @@ maa> run T                                    # REPL 行 → tokenize → argv �
    **line** 路径把 `act.run` 的 Promise 交给独占槽——任务未结束前 `click` 等独占命令立即
    `SESSION_BUSY`。`stop` / `quit` / `exit` / 缓存观测仍可并行。`--session` / `--cmd` 的 exec `run` 同样
    持有到任务真正结束。交互式本机 stdin REPL（无 `--session`）仍由 daemon 的「已有任务在跑」兜底。
-   `quit` / `exit` 先回 `closing`，约 150ms 后再结束会话进程（含未完成的 occupy），比 `stop` 更彻底；
+   `quit` / `exit` 先回 `closing`，约 150ms 后关闭管道，等待 daemon 退出再结束会话进程。
    只停任务不停会话仍用 `stop`。停完任务仍占槽时用 `repl --session <name> --session-stop`。
 7. **host 准备期也可停**：命名会话把 `run` 列为 exclusive 之后，真正的 daemon `run` 还要等
    `ensureSession`（连接 / 项目扫描 / pretask）。独占请求进入时分配 host 取消身份；`stop`

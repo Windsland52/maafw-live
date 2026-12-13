@@ -116,13 +116,13 @@ export async function main(argv: string[]): Promise<number> {
   /* `--session <name>`：把整条 argv（剥掉 --session 本体）送进常驻会话执行。
    * `repl` 自己的 --session 是"起/查/收会话"的参数，不是转发旗标，不能拦。 */
   const sessionName = typeof rough.values.session === 'string' ? rough.values.session : undefined
-  if (sessionName && cmd.name !== 'repl') {
-    const result = await forwardToSession(sessionName, stripSessionFlag(argv))
+  if (sessionName !== undefined && cmd.name !== 'repl') {
+    const result = await forwardToSession(sessionName, stripSessionFlag(argv), rough.values.cwd ? process.cwd() : undefined)
     emit(cmd.name, result, { json: flags.json, color: flags.color })
     return result.exitCode
   }
 
-  const { result } = await dispatchArgv(argv, { cwd })
+  const { result } = await dispatchArgv(argv, { cwd: process.cwd() })
   emit(cmd.name, result, { json: flags.json, color: flags.color })
   return result.exitCode
 }

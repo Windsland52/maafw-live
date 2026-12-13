@@ -18,12 +18,12 @@ import { readNodeFile, readParamFile } from '../runtime/node-source.js'
 import { describeMisses } from '../runtime/reco-verdict.js'
 import { ocrModelStatus } from '../runtime/ocr-model.js'
 import { ocrModelName, suggestThreshold } from './reco.js'
-import { ensureSession, SessionError, type SessionOptions, type SessionState } from '../runtime/session.js'
+import { currentSession, disconnectSession, ensureSession, SessionError, type SessionOptions } from '../runtime/session.js'
 import { writeRunReceipt } from '../runtime/receipts.js'
 import { cancelHostRun, currentHostRunId, hostRunCancelled } from '../runtime/host-run.js'
 import { runTaskVerdict } from '../runtime/run-verdict.js'
 import {
-  ensureSessionDir, pidAlive, readSessionMeta, sendToSession, sendToSessionExec, SessionServer, SessionTimeoutError,
+  ensureSessionDir, pidAlive, lookupSession, sendToSession, sendToSessionExec, SessionServer, SessionIoError, SessionTimeoutError,
   sessionPipePath, sessionServeLogTail,
   spawnSessionServer, stopSession, validSessionName, waitPipeReady,
   type ServeRequest, type SessionRequestClass,
@@ -67,7 +67,7 @@ const HELP = [
   '  logs [n]                       daemon 原生 stderr 尾部（默认 20）',
   '  run <entry> [--timeout ms|0] [--preset name] [--override json] [--resource-dir d] [--watch]   （异步执行，不阻塞提示符；--watch 持续打节点转移；项目模式叠四级 override）',
   '  stop                           停止运行中的任务',
-  '  click <x> <y> | swipe <x1> <y1> <x2> <y2> [--duration ms] [--via "x,y;x,y"] | key <code> | text <string>',
+  '  click <x> <y> [--expect-seq N | --expect-frame <hash>] | swipe <x1> <y1> <x2> <y2> [--duration ms] [--via "x,y;x,y"] | key <code> | text <string>',
   '       swipe --via 走 touch_down→逐点 touch_move→touch_up：**一条笔画画折线**（中途不抬手）',
   '  press <x> <y> [--duration ms] | dbclick <x> <y> | keys <c[,c+..]> | scroll <dx> <dy> | move <dx> <dy>',
   '  touchdown <x> <y> | touchmove <x> <y> | touchup       裸触点原语（跨命令维持同一次按压）',
@@ -299,6 +299,7 @@ export const replCommand: Command = {
     'session-status': { type: 'boolean' },
     'session-stop': { type: 'boolean' },
     'session-serve': { type: 'string' },
+    'session-id': { type: 'string' },
   },
 
   async run(ctx): Promise<CommandResult> {
@@ -317,26 +318,23 @@ export const replCommand: Command = {
       if (!validSessionName(name)) {
         return fail('BAD_ARGUMENTS', '会话名只允许字母数字与 - _（1..48 字符）：' + JSON.stringify(name), undefined, EXIT.USAGE)
       }
-      return await runNamedSession(name, ctx)
+      try { return await runNamedSession(name, ctx) }
+      catch (e) {
+        if (e instanceof SessionIoError) return fail(e.code, e.message, undefined, EXIT.FAIL)
+        throw e
+      }
     }
 
     const client = spawnDaemon()
     const out = (line: string): void => { process.stdout.write(line + '\n') }
-    const state: { session: string; plan: SessionState['plan'] | null } = { session: '(未连接)', plan: null }
-    const remember = (s: SessionState): void => {
-      state.session = String((s.session as { target?: unknown } | null)?.target ?? '(已连接)')
-      state.plan = s.plan ?? null
-    }
-
     const o: SessionOptions = sessionOptions(ctx)
     if (o.project || o.kind) {
       /* 起连 = 启动工作：pretask 要跑（--no-pretask 关）。项目 pretask 先于设备扫描，
        * "启动模拟器"类脚本冷启动也到得了（P0-2）。 */
       if (o.pretask === undefined) o.pretask = true
       try {
-        const s = await ensureSession(client, o)
-        remember(s)
-        out('已连接：' + state.session)
+        await ensureSession(client, o)
+        out('已连接：' + sessionLabel(client))
       } catch (e) {
         out('连接失败：' + (e instanceof Error ? e.message : String(e)))
       }
@@ -371,10 +369,10 @@ export const replCommand: Command = {
       for (;;) {
         /* 提示符带连接状态：启动连接失败 / 主动 disconnect / daemon 层重连失败后
          * 显示「未连接」，别让一个裸 maa> 看起来像会话可用。 */
-        if (process.stdin.isTTY) process.stdout.write(state.session === '(未连接)' ? 'maa(未连接)> ' : 'maa> ')
+        if (process.stdin.isTTY) process.stdout.write(currentSession(client) ? 'maa> ' : 'maa(未连接)> ')
         const line = await ask()
         if (line === null) break
-        const step = await runReplLine(line, { client, out, state, remember })
+        const step = await runReplLine(line, { client, out })
         if (step === 'quit') break
       }
     } finally {
@@ -389,22 +387,21 @@ export const replCommand: Command = {
 /** 一条 REPL 命令的执行结果：`quit` 表示该收会话了（quit/exit 或 EOF）。 */
 type ReplStep = 'continue' | 'quit'
 
-/** 一条 REPL 命令的运行时依赖。
- *
- * 抽出来是为了让**命名常驻会话**（`--session`）复用同一份命令实现：它从命名管道收命令、
- * 把输出按条回给调用方，但 switch 里那几十条命令的语义必须与交互式 repl 完全一致——
- * 复制一份必然漂移（本仓最贵的一类返工就是"两处同义实现各自演化"）。 */
+function sessionLabel(client: DaemonClient): string {
+  return String(currentSession(client)?.session?.target ?? '(已连接)')
+}
+
+/** stdin 和命名会话的 line 请求共用一套 REPL 命令。 */
 interface ReplRuntime {
   client: DaemonClient
   out: (line: string) => void
-  state: { session: string; plan: SessionState['plan'] | null }
-  remember: (s: SessionState) => void
   /** 命名会话 line 路径：提交回执可以先走，独占槽等到这个 Promise 结束才放。 */
   occupyUntil?: (work: Promise<unknown>) => void
 }
 
 async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
-  const { client, out, state, remember } = rt
+  const { client, out } = rt
+  const state = currentSession(client) ?? { plan: undefined }
   const tokens = tokenize(line)
   if (!tokens.length) return 'continue'
   const head = tokens[0]
@@ -420,43 +417,34 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
               out(short(await act.deviceList(client, (tokens[1] as 'all' | 'adb' | 'win32') ?? 'all')))
               break
             case 'connect': {
-              let s
-              try {
-                if (tokens[1] === 'project') {
-                  /* 会话内手动重连也是一次"启动"：pretask 照跑（非零中止、超时 120s）。
-                   * --controller/--resource 补的是"连接 project 但挑哪套 controller/resource"——
-                   * 此前会话里选不了（P0-3 漂移点），一次性 CLI 早就有。 */
-                  s = await ensureSession(client, {
-                    project: tokens[2],
-                    ...(readFlag(tokens, '--controller') ? { controller: readFlag(tokens, '--controller') } : {}),
-                    ...(readFlag(tokens, '--resource') ? { resource: readFlag(tokens, '--resource') } : {}),
-                    hwnd: readFlag(tokens, '--hwnd') ?? tokens[3],
-                    address: readFlag(tokens, '--address') ?? tokens[3],
-                    pretask: !tokens.includes('--no-pretask'),
-                  })
-                } else {
-                  s = await ensureSession(client, {
-                    kind: tokens[1],
-                    target: tokens[2],
-                    ...(readFlag(tokens, '--short-side') ? { shortSide: Number(readFlag(tokens, '--short-side')) } : {}),
-                    ...(readFlag(tokens, '--long-side') ? { longSide: Number(readFlag(tokens, '--long-side')) } : {}),
-                    ...(tokens.includes('--raw') ? { rawSize: true } : {}),
-                  })
-                }
-              } catch (e) {
-                /* daemon 层连接失败时旧控制器已被销毁：摘要退回未连接（提示符会显示），
-                 * 但保留 state.plan——它只是项目规划，离线 reco/crop 仍可用。规划阶段的失败
-                 * 发生在 connect 之前，旧会话/控制器还在，摘要保持原样。 */
-                if (e instanceof SessionError && e.code === 'CONNECT_FAILED') state.session = '(未连接)'
-                throw e
+              if (!tokens[1] || (tokens[1] === 'project' && !tokens[2])) {
+                out('用法：connect project <dir> 或 connect <win32|adb|gamepad> [target]')
+                break
               }
-              remember(s)
-              out('已连接：' + state.session)
+              if (tokens[1] === 'project') {
+                const target = tokens[3]?.startsWith('--') ? undefined : tokens[3]
+                await ensureSession(client, {
+                  project: tokens[2],
+                  controller: readFlag(tokens, '--controller'),
+                  resource: readFlag(tokens, '--resource'),
+                  hwnd: readFlag(tokens, '--hwnd') ?? target,
+                  address: readFlag(tokens, '--address') ?? target,
+                  pretask: !tokens.includes('--no-pretask'),
+                })
+              } else {
+                await ensureSession(client, {
+                  kind: tokens[1],
+                  target: tokens[2],
+                  ...(readFlag(tokens, '--short-side') ? { shortSide: Number(readFlag(tokens, '--short-side')) } : {}),
+                  ...(readFlag(tokens, '--long-side') ? { longSide: Number(readFlag(tokens, '--long-side')) } : {}),
+                  ...(tokens.includes('--raw') ? { rawSize: true } : {}),
+                })
+              }
+              out('已连接：' + sessionLabel(client))
               break
             }
             case 'disconnect':
-              out(short(await act.disconnect(client)))
-              state.session = '(未连接)'
+              out(short(await disconnectSession(client)))
               break
             case 'screencap': {
               /* --out 与位置参数都收（与 CLI 一致）；未知选项按上面白名单报错，不再写脏文件。 */
@@ -825,9 +813,10 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
               break
             }
             case 'click': {
-              const a = nums(tokens, 1, 2)
-              if (!a) { out('用法：click <x> <y>'); break }
-              out(short(await act.input(client, { kind: 'click', x: a[0], y: a[1] })))
+              const { result } = await dispatchArgv(tokens, { client, cwd: process.cwd() })
+              if (result.error) out(result.error.message.replace('用法：maafw-live click', '用法：click'))
+              else if (result.data) out(short(result.data))
+              else for (const line of result.human ?? []) out(line)
               break
             }
             case 'swipe': {
@@ -1142,14 +1131,16 @@ async function runNamedSession(name: string, ctx: CommandContext): Promise<Comma
       EXIT.USAGE)
   }
 
+  const { meta: existing, failure: metaFailure } = lookupSession(name)
+  if (metaFailure) return metaFailure
   if (wantStop) {
-    const meta = readSessionMeta(name)
+    const meta = existing
     if (!meta) return { exitCode: EXIT.OK, human: ['会话 ' + name + ' 不存在（无需收）'], data: { name, existed: false } }
-    stopSession(name)
+    const failed = await stopSession(meta)
+    if (failed) return failed
     return { exitCode: EXIT.OK, human: ['已收掉会话 ' + name + '（pid ' + meta.pid + '）'], data: { name, pid: meta.pid } }
   }
 
-  const existing = readSessionMeta(name)
   if (wantStatus) {
     if (!existing) return { exitCode: EXIT.OK, human: ['会话 ' + name + '：不存在'], data: { name, exists: false } }
     const alive = pidAlive(existing.pid)
@@ -1174,11 +1165,14 @@ async function runNamedSession(name: string, ctx: CommandContext): Promise<Comma
   /* 起会话：把本次的连接参数原样交给常驻进程（同一套 CLI 旗标，不另造参数面） */
   let meta = existing
   if (!meta || !pidAlive(meta.pid)) {
-    if (meta) stopSession(name)
+    if (meta) {
+      const failed = await stopSession(meta)
+      if (failed) return failed
+    }
     /* 连接参数透传 = CONNECT_OPTIONS 全集：之前只传 7 个字符串项，--no-pretask /
      * --short-side / --long-side / --raw 在 --session 下被静默丢掉（P0-2）。
      * 布尔值以裸旗标形态进 argv（connectArgsToArgv 对 true 只发 --k）。 */
-    const connectArgs: Record<string, unknown> = {}
+    const connectArgs: Record<string, unknown> = { cwd: ctx.cwd }
     for (const k of ['project', 'controller', 'resource', 'hwnd', 'address', 'kind', 'target', 'short-side', 'long-side']) {
       const v = ctx.values[k]
       if (typeof v === 'string') connectArgs[k] = v
@@ -1192,7 +1186,8 @@ async function runNamedSession(name: string, ctx: CommandContext): Promise<Comma
       /* 真因几乎都在常驻进程自己的日志里（最常见的两种：POSIX 残留 socket 的 EADDRINUSE、
        * 连接参数不合法）。不读回来就只剩"不可连"这种没法行动的说法。 */
       const tail = sessionServeLogTail(name)
-      stopSession(name)
+      const failed = await stopSession(meta)
+      if (failed) return failed
       return fail('SESSION_NOT_READY',
         '会话 ' + name + ' 起了但管道 ' + meta.pipe + ' ' + SESSION_START_WAIT_MS + 'ms 内不可连（常驻进程启动即失败）',
         (tail.length ? '常驻进程日志尾部：\n    ' + tail.join('\n    ') + '\n' : '') +
@@ -1236,7 +1231,10 @@ async function runNamedSession(name: string, ctx: CommandContext): Promise<Comma
         }
         for (const o of rep.lines) process.stdout.write(o + '\n')
         if (rep.error) process.stdout.write('错误：' + rep.error + '\n')
-        if (rep.closing || /^(quit|exit)\s*$/i.test(l.trim())) break
+        if (rep.closing) {
+          const failed = await stopSession(meta, true)
+          return failed ?? { exitCode: EXIT.OK, human: ['会话 ' + name + ' 已结束'], data: { name, pid: meta.pid } }
+        }
       }
     } finally {
       rl.close()
@@ -1259,7 +1257,7 @@ async function runNamedSession(name: string, ctx: CommandContext): Promise<Comma
     let rep
     try {
       if (argv) {
-        rep = await sendToSessionExec(meta, argv, forwardWaitForArgv(argv, false))
+        rep = await sendToSessionExec(meta, argv, forwardWaitForArgv(argv, false), ctx.values.cwd ? ctx.cwd : undefined)
       } else {
         rep = await sendToSession(meta, line, waitForReplLine(line))
       }
@@ -1295,8 +1293,9 @@ async function runNamedSession(name: string, ctx: CommandContext): Promise<Comma
       human.push('错误：' + rep.error)
       if (exitCode === EXIT.OK) exitCode = EXIT.FAIL
     }
-    if (rep.closing || /^(quit|exit)\s*$/i.test(line.trim())) {
-      stopSession(name)
+    if (rep.closing) {
+      const failed = await stopSession(meta, true)
+      if (failed) return failed
       break
     }
   }
@@ -1320,14 +1319,16 @@ export function replToArgv(line: string): string[] | null {
   const head = t[0] ?? ''
   switch (head) {
     case 'connect': {
-      if (t[1] === 'project') return ['connect', '--project', ...(t.slice(2).length ? t.slice(2) : [])]
-      if (t[1] === 'win32') {
-        if (!t[2]) return null
-        return ['connect', '--kind', 'win32', '--target', t[2], ...t.slice(3)]
+      if (t[1] === 'project') {
+        // connect project <dir> [hwnd|address]，实际选用哪个字段由项目控制器类型决定。
+        if (t[3] && !t[3].startsWith('--')) {
+          return ['connect', '--project', t[2], '--hwnd', t[3], '--address', t[3], ...t.slice(4)]
+        }
+        return ['connect', '--project', ...t.slice(2)]
       }
-      if (t[1] === 'adb') {
-        if (!t[2]) return null
-        return ['connect', '--kind', 'adb', '--address', t[2], ...t.slice(3)]
+      if (t[1] === 'win32' || t[1] === 'adb') {
+        const target = t[2] && !t[2].startsWith('--') ? ['--target', ...t.slice(2)] : t.slice(2)
+        return ['connect', '--kind', t[1], ...target]
       }
       /* `connect --project d` 这类直接就是 argv 形态 */
       if (t[1]?.startsWith('--')) return t
@@ -1376,8 +1377,8 @@ export function classifyReplLine(line: string): SessionRequestClass {
  * 所以 `--watch`、别名、位置参数都绕不过去；line 先经 `replToArgv` 翻译，
  * 翻不了的 REPL 私有命令再按 head/子命令判定。
  */
-async function classifySessionRequest(req: ServeRequest, client: DaemonClient): Promise<SessionRequestClass> {
-  const cwd = process.cwd()
+async function classifySessionRequest(req: ServeRequest, client: DaemonClient, baseDir: string): Promise<SessionRequestClass> {
+  const cwd = req.cwd ?? baseDir
   if (req.kind === 'exec') {
     const argv = req.argv ?? []
     const plan = await planDispatch(argv, { client, cwd })
@@ -1404,27 +1405,23 @@ function waitForReplLine(line: string, mayStartSession = false): number {
 /** 常驻侧：从命名管道收命令，交给与交互式 repl 同一份 `runReplLine` 执行。 */
 async function runSessionServer(name: string, ctx: CommandContext): Promise<CommandResult> {
   const client = spawnDaemon()
-  const state: { session: string; plan: SessionState['plan'] | null } = { session: '(未连接)', plan: null }
-  const remember = (s: SessionState): void => {
-    state.session = String((s.session as { target?: unknown } | null)?.target ?? '(已连接)')
-    state.plan = s.plan ?? null
-  }
-
   const server = new SessionServer({
-    classify: (req) => classifySessionRequest(req, client),
+    classify: (req) => classifySessionRequest(req, client, ctx.cwd),
     onLine: (line, reply, out) => {
       let occupy: Promise<unknown> | undefined
       void runReplLine(line, {
-        client, out, state, remember,
+        client, out,
         occupyUntil: (work) => { occupy = work },
       })
         .then((step) => {
           reply({ ok: true, lines: [], occupy, ...(step === 'quit' ? { closing: true } : {}) })
           if (step === 'quit') {
             /* 收尾延后一拍：先把回执写出去，调用方才能读到"会话已结束"而不是连接被掐 */
-            setTimeout(() => {
+            setTimeout(async () => {
               server.close()
-              try { client.close() } catch { /* ignore */ }
+              client.close()
+              // 等 daemon 走完 shutdown，让它有机会按自己的子进程句柄回收 agent。
+              while (client.stats().alive) await new Promise(resolve => setTimeout(resolve, 25))
               process.exit(0)
             }, 150)
           }
@@ -1433,8 +1430,8 @@ async function runSessionServer(name: string, ctx: CommandContext): Promise<Comm
     },
     /* exec 路径：argv → dispatchArgv（与一次性 CLI 同一份实现），result 结构化回给调用方。
      * human 行同时推进本请求的回执缓冲——非 --json 的调用方要的文本、会话日志都靠它。 */
-    onExec: (argv, reply, out) => {
-      void dispatchArgv(argv, { client, cwd: process.cwd() })
+    onExec: (argv, reply, out, cwd = ctx.cwd) => {
+      void dispatchArgv(argv, { client, cwd })
         .then(({ result }) => {
           for (const l of result.human ?? []) out(l)
           reply({
@@ -1445,7 +1442,7 @@ async function runSessionServer(name: string, ctx: CommandContext): Promise<Comm
         })
         .catch((e) => reply({ ok: false, error: e instanceof Error ? e.message : String(e) }))
     },
-  })
+  }, typeof ctx.values['session-id'] === 'string' ? ctx.values['session-id'] : undefined)
 
   /* 先建连接、再 listen：反过来的话命令可能在 `ensureSession` 完成**之前**到达，
    * 那条命令会跑在一个还没连接的会话上（表现为"第一条命令报未连接，第二条才好"）。
@@ -1457,9 +1454,8 @@ async function runSessionServer(name: string, ctx: CommandContext): Promise<Comm
     /* 命名会话的起连同样算"启动"（--no-pretask 已可经 connectArgs 透传进来） */
     if (o.pretask === undefined) o.pretask = true
     try {
-      const s = await ensureSession(client, o)
-      remember(s)
-      startup.push('已连接：' + state.session)
+      await ensureSession(client, o)
+      startup.push('已连接：' + sessionLabel(client))
     } catch (e) {
       startup.push('连接失败：' + (e instanceof Error ? e.message : String(e)))
     }

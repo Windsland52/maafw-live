@@ -5,14 +5,14 @@
  * （控制器规划、资源解析、时间线）都不许写在这里——REPL 与其它壳（编辑器插件、面板）调的是同一批动作函数。
  */
 import { mkdirSync } from 'node:fs'
-import { watchLogs } from '../runtime/log-watch.js'
+import { watchLogs, type WatchStats } from '../runtime/log-watch.js'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { defaultRunDir, DaemonCallError } from '../client/daemon.js'
 import { EXIT, fail, type Command, type CommandResult, type ExitCode } from '../protocol.js'
 import { parseOptionArgs } from '../option-args.js'
 import * as act from '../runtime/actions.js'
 import { withDaemon } from '../runtime/actions.js'
-import { describeSession, ensureSession, SessionError, type SessionOptions, type SessionState } from '../runtime/session.js'
+import { currentSession, describeSession, disconnectSession, ensureSession, SessionError, type SessionOptions, type SessionState } from '../runtime/session.js'
 import { writeRunReceipt } from '../runtime/receipts.js'
 import { pruneDir } from '../runtime/prune.js'
 import { installRunSignalGuard } from '../runtime/signal-guard.js'
@@ -235,7 +235,7 @@ export const deviceCommand: Command = {
 
 export const connectCommand: Command = {
   name: 'connect',
-  summary: '连接设备（进程态：命令退出即断开；多步操作用 maafw-live repl）',
+  summary: '连接设备（用 --session 或 repl 在多条命令间复用连接）',
   usage: 'maafw-live connect --project <dir> | --kind win32|adb|gamepad [--target ...]',
   options: { ...CONNECT_OPTIONS },
 
@@ -253,7 +253,7 @@ export const connectCommand: Command = {
           /* 重建控制器会让旧流失效：如实说，别让调用方以为是设备卡了（曾经是"流静默死掉"） */
           lines.push('', '帧流：已停止（本次连接重建了控制器）；要看帧就 stream start 重开。')
         }
-        lines.push('', '注意：连接是进程态，本命令退出即断开。多步操作请用 maafw-live repl（连接一次、命令复用）。')
+        if (!ctx.client) lines.push('', '注意：连接是进程态，本命令退出即断开。多步操作请用 maafw-live repl（连接一次、命令复用）。')
         return {
           exitCode: EXIT.OK,
           human: lines,
@@ -272,21 +272,16 @@ export const connectCommand: Command = {
 
 export const disconnectCommand: Command = {
   name: 'disconnect',
-  summary: '断开设备并销毁 Tasker/Controller（会话内命令，等价于结束 REPL 会话）',
-  usage: 'maafw-live disconnect --session <name>（一次性形态：为断开先新连一次，没意义）',
+  summary: '断开当前设备并清除项目计划，保留会话进程',
+  usage: 'maafw-live disconnect --session <name>',
   options: { ...CONNECT_OPTIONS },
   /* 为断开先新连一次是自相矛盾的操作——断开会话态才需要"断开"（P0-3 L4） */
   requiresSession: true,
 
   async run(ctx): Promise<CommandResult> {
-    const o = sessionOptions(ctx)
-    if (!o.project && !o.kind) {
-      return fail('BAD_ARGUMENTS', '需要 --project 或 --kind 才能建立会话再断开', undefined, EXIT.USAGE)
-    }
     try {
       return await withDaemon(ctx, async (client) => {
-        await ensureSession(client, o)
-        const r = await act.disconnect(client)
+        const r = await disconnectSession(client)
         return { exitCode: EXIT.OK, human: ['已断开：' + JSON.stringify(r)], data: r }
       })
     } catch (e) {
@@ -598,7 +593,8 @@ export const runCommand: Command = {
       return fail('BAD_ARGUMENTS', '缺少入口任务名：--entry <task>',
         '项目模式=interface.json 的 task 名；bundle 模式=pipeline 首节点名', EXIT.USAGE)
     }
-    if (!o.project && !resourceDir) {
+    const existing = ctx.client && !resourceDir && !hasConnectArgs(ctx.values) ? currentSession(ctx.client) : undefined
+    if (!o.project && !resourceDir && !existing?.plan) {
       return fail('BAD_ARGUMENTS', '要么给 --project <dir>，要么给 --resource-dir <dir>', undefined, EXIT.USAGE)
     }
 
@@ -644,7 +640,7 @@ export const runCommand: Command = {
         })
         const aborted = (): boolean => hostRunCancelled(hostId) || !!sigGuard.code
         try {
-          const s = await ensureSession(client, o)
+          const s = existing ?? await ensureSession(client, o)
           if (aborted()) {
             return stoppedBeforeSubmitResult({
               session: s, verbose: ctx.flags.verbose, entry,
@@ -655,11 +651,11 @@ export const runCommand: Command = {
           let args: Record<string, unknown>
           let resolvedEntry: string = entry
           let appliedLines: string[] = []
-          if (o.project) {
+          if (s.plan) {
             /* 入口解析 / task 适用性 / 四级 override / agent 桥接只有一份实现：
              * REPL `run` 调的是同一个 prepareProjectRun，不再各长一套规则。 */
             const prep = act.prepareProjectRun({
-              project: s.plan!,
+              project: s.plan,
               entry,
               presetName,
               override,
@@ -718,19 +714,24 @@ export const runCommand: Command = {
                 },
               )
             : null
-          if (aborted()) {
-            if (watcher) watcher.stop()
-            return stoppedBeforeSubmitResult({
-              session: s, verbose: ctx.flags.verbose, entry: resolvedEntry,
-              timeoutMs, durationMs: Date.now() - startedAt,
-              interrupted: sigGuard.code, extraWarns,
-            })
-          }
           /* Ctrl-C / kill：发 run_stop，回执照常落盘；退出码 128+signo。钩子在 ensureSession
            * 之前就挂上，准备期中断同样取消这次提交。act.run 抛错也在下面 finally 摘钩。 */
-          const r = await act.run(client, { ...args, hostRunId: hostId }, timeoutMs)
+          let watchStats: WatchStats | undefined
+          let r: Awaited<ReturnType<typeof act.run>>
+          try {
+            if (aborted()) {
+              return stoppedBeforeSubmitResult({
+                session: s, verbose: ctx.flags.verbose, entry: resolvedEntry,
+                timeoutMs, durationMs: Date.now() - startedAt,
+                interrupted: sigGuard.code, extraWarns,
+              })
+            }
+            r = await act.run(client, { ...args, hostRunId: hostId }, timeoutMs)
+          } finally {
+            try { watchStats = watcher?.stop() }
+            catch (e) { extraWarns.push('日志跟随收尾失败：' + String(e)) }
+          }
           const interrupted = sigGuard.code
-          const watchStats = watcher ? watcher.stop() : null
           if (r.ok === false || !r.record) {
             /* 调用级失败：任务根本没跑起来（未连接 / 资源缺失 / 已有任务在跑）→ FINDINGS */
             return {

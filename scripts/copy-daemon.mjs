@@ -16,7 +16,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
-const files = ['framed.mjs', 'reco_child.mjs']
+const files = ['framed.mjs', 'input.mjs', 'reco_child.mjs']
 
 mkdirSync(join(root, 'lib', 'daemon'), { recursive: true })
 for (const f of files) {

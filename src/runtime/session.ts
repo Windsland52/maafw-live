@@ -8,7 +8,7 @@
  */
 import type { DaemonClient } from '../client/daemon.js'
 import { loadInterface, resolveResourcePaths } from '../interface/index.js'
-import { planProject, connect, type ProjectPlan } from './actions.js'
+import { planProject, connect, disconnect, type ProjectPlan } from './actions.js'
 import { runPretasks } from './pretask.js'
 
 export interface SessionOptions {
@@ -47,6 +47,37 @@ export interface SessionState {
   notes?: string[]
   /** 本次连接重建了控制器、因而停掉了上一轮的帧流（daemon 回执 streamStopped）：调用方要接着看帧就重开流 */
   streamStopped?: boolean
+}
+
+/** REPL 和转发的 argv 共用一份连接状态。daemon 重启后原计划不能跟到新连接。 */
+const sessions = new WeakMap<DaemonClient, { state: SessionState; generation: number }>()
+
+export function currentSession(client: DaemonClient): SessionState | undefined {
+  const saved = sessions.get(client)
+  if (!saved) return undefined
+  const stats = client.stats()
+  if (stats.alive && stats.restarts === saved.generation) return saved.state
+  sessions.delete(client)
+  return undefined
+}
+
+export function disconnectSession(client: DaemonClient) {
+  sessions.delete(client)
+  return disconnect(client)
+}
+
+async function reconnect(client: DaemonClient, args: Record<string, unknown>, plan?: ProjectPlan, notes?: string[]): Promise<SessionState> {
+  // 在真正重建控制器时失效。规划失败并未触碰原控制器。
+  sessions.delete(client)
+  const conn = await connect(client, args)
+  if (conn.ok === false) throw new SessionError(conn.error ?? '连接失败', 'CONNECT_FAILED')
+  const state: SessionState = {
+    connected: true, session: conn.session ?? null,
+    ...(plan ? { plan, notes } : {}),
+    ...(conn.streamStopped === true ? { streamStopped: true } : {}),
+  }
+  sessions.set(client, { state, generation: client.stats().restarts })
+  return state
 }
 
 export class SessionError extends Error {
@@ -102,28 +133,18 @@ export async function ensureSession(client: DaemonClient, o: SessionOptions): Pr
     }
     /* pretask 的位置是契约的一部分：PI 要求它在**连接 Controller 之前**跑完，非零退出即中止启动。
      * 放到 connect 之后就不再是同一件事（控制器已经建出来了）。 */
-    const conn = await connect(client, { ...planned.plan.connect })
-    if (conn && conn.ok === false) throw new SessionError(conn.error ?? '连接失败', 'CONNECT_FAILED')
-    return {
-      connected: true, plan: planned, session: conn.session ?? null,
-      /* 资源侧提示（多个条目适用、已替用户选了哪一个）与控制器提示同一条 human 通道 */
-      notes: [...(planned.plan.notes ?? []), ...(planned.resource?.notes ?? []), ...loadWarns, ...preNotes],
-      ...(conn.streamStopped === true ? { streamStopped: true } : {}),
-    }
+    return reconnect(client, { ...planned.plan.connect }, planned,
+      [...(planned.plan.notes ?? []), ...(planned.resource?.notes ?? []), ...loadWarns, ...preNotes])
   }
 
-  const conn = await connect(client, {
+  const target = o.target ?? (o.kind === 'adb' ? o.address : undefined)
+  return reconnect(client, {
     kind: o.kind,
-    ...(o.target ? { target: o.target } : {}),
+    ...(target ? { target } : {}),
     ...(o.shortSide ? { shortSide: o.shortSide } : {}),
     ...(o.longSide ? { longSide: o.longSide } : {}),
     ...(o.rawSize ? { rawSize: true } : {}),
   })
-  if (conn && conn.ok === false) throw new SessionError(conn.error ?? '连接失败', 'CONNECT_FAILED')
-  return {
-    connected: true, session: conn.session ?? null,
-    ...(conn.streamStopped === true ? { streamStopped: true } : {}),
-  }
 }
 
 /**

@@ -46,9 +46,10 @@ async function inject(
       if (r.ok === false) {
         const msg = String(r.error ?? 'daemon 拒绝')
         if (expectGuard && /帧身份守卫|EXPECT_FAILED/.test(msg + String(r.code ?? ''))) {
-          return fail('EXPECT_FAILED', msg, '重看当前画面再点', EXIT.FINDINGS)
+          return { ...fail('EXPECT_FAILED', msg, '重看当前画面再点', EXIT.FINDINGS), data: r }
         }
-        return fail(String(r.code ?? 'INPUT_REJECTED'), msg, undefined, EXIT.FINDINGS)
+        const exit = r.code === 'INPUT_FAILED' ? EXIT.FAIL : r.code === 'BAD_ARGUMENTS' ? EXIT.USAGE : EXIT.FINDINGS
+        return { ...fail(String(r.code ?? 'INPUT_REJECTED'), msg, undefined, exit), data: r }
       }
       /* 动作回执帧（daemon 已落盘到 runDir/action-frames/）：一次性 CLI 下 seq 没有消费者
        * （frame_get 不可达），路径才是能复核"动作前后"的东西。 */
@@ -83,12 +84,17 @@ export const clickCommand: Command = {
     if (miss) return miss
     const x = Number(ctx.positionals[0])
     const y = Number(ctx.positionals[1])
-    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+    if (ctx.positionals.length !== 2 || ctx.positionals.some(v => !v.trim()) || !Number.isFinite(x) || !Number.isFinite(y)) {
       return fail('BAD_ARGUMENTS', '用法：maafw-live click <x> <y>', undefined, EXIT.USAGE)
     }
     const expectSeq = num(ctx.values, 'expect-seq')
-    const expectFrame = typeof ctx.values['expect-frame'] === 'string' && ctx.values['expect-frame']
-      ? String(ctx.values['expect-frame']) : undefined
+    const expectFrame = ctx.values['expect-frame']
+    if (ctx.values['expect-seq'] !== undefined && (!Number.isSafeInteger(expectSeq) || !expectSeq || expectSeq < 1)) {
+      return fail('BAD_ARGUMENTS', '--expect-seq 必须为正整数', undefined, EXIT.USAGE)
+    }
+    if (expectFrame !== undefined && (typeof expectFrame !== 'string' || !/^[01]{64}$/.test(expectFrame))) {
+      return fail('BAD_ARGUMENTS', '--expect-frame 必须是 frame get 返回的 64 位二进制串', undefined, EXIT.USAGE)
+    }
     /* 帧身份守卫在一次性 CLI 下必然失败：daemon 随命令死，seq 从 1 起——守卫核对的"当前帧"
      * 只能是这一帧本身。要跨命令的帧身份得用常驻会话（maafw-live repl --session <名>，
      * 会话侧注入 ctx.client，与 withDaemon 的新建路径区分开）。 */
@@ -96,6 +102,9 @@ export const clickCommand: Command = {
       return fail('EXPECT_FAILED',
         '帧身份守卫（--expect-seq / --expect-frame）需要常驻会话——一次性命令的 daemon 每条都重启，seq 从 1 起，守卫永远核不到你存的那帧。要跨命令核帧用：maafw-live repl --session <名> --cmd "click x y --expect-seq N"',
         undefined, EXIT.FINDINGS)
+    }
+    if ((expectSeq !== undefined || expectFrame !== undefined) && (o.project || o.kind)) {
+      return fail('BAD_ARGUMENTS', '守卫点击不能同时重建设备连接，请在原会话内点击', undefined, EXIT.USAGE)
     }
     return inject(
       ctx,
@@ -181,8 +190,8 @@ export const keysCommand: Command = {
     const miss = needSession(o, ctx)
     if (miss) return miss
     const raw = String(ctx.positionals[0] ?? '')
-    const codes = raw.split(/[+,]/).map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n > 0)
-    if (!codes.length) {
+    const codes = raw.split(/[+,]/).map((s) => Number(s.trim()))
+    if (!codes.length || codes.some(n => !Number.isInteger(n) || n <= 0)) {
       return fail('BAD_ARGUMENTS', '用法：maafw-live keys <code[,code+...]>（至少一个正整数键码）', undefined, EXIT.USAGE)
     }
     return inject(

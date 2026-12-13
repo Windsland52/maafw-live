@@ -57,3 +57,5 @@ jobs:
       # 唯一带 candidates 跑真识别的验收（离线）：父进程把 N 条候选折进同一个 cases、
       # 识别子进程逐例换 roi 回来——这条通道桩 daemon 钉不住，只在真识别里成立
       - run: npm run accept:roi-compare
+      # 默认离线，以合成控制器验证固定帧、留存与断开后的裁剪。
+      - run: npm run accept:workbench

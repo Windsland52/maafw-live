@@ -23,7 +23,7 @@ function setupLibrary(entries, quota) {
   }
   S.runDir = runDir
   S.kfQuota = quota
-  S.l0.roll = entries
+  S.l0.roll = entries.map(e => ({ ...e, session: { daemon: S.daemonId, gen: S.connGen, kind: 'adb', target: 'quota-test' } }))
   S.l0.anchor = []
   S.ring = entries.map((e) => ({ seq: e.seq, w: 8, h: 6, fw: 16, fh: 12 }))
   S.session = { kind: 'adb', target: 'quota-test' }

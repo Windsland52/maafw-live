@@ -48,6 +48,15 @@ maafw-live 的重要更改记录。格式参考 [Keep a Changelog](https://keepa
   `repl --session --cmd --json` 的顶层 `warnings` 同样带出。新增 `test/unit-session-warnings.mjs`
   覆盖同版 / 混版 / 缺 `cliVersion` / 原有业务 warnings 四类。
 
+### 修复
+
+- `click --expect-seq` 比较同一连接的历史原图和动作前新截图。截图失败、原图缺失或画面变化时拒绝点击。
+  交互式 `click` 与 CLI 共用参数校验。控制器执行失败时返回 `INPUT_FAILED` 和失败步骤。
+- 关键帧按捕获时的连接归档。重复升格时校验磁盘文件的 SHA-256。不同 daemon 的动作截图使用独立文件名。
+- 命名会话中的 `run` 复用当前项目。转发命令支持调用方的 `--cwd`。任务异常时关闭日志跟随。
+  `repl --cmd "connect adb <地址>"` 将指定地址传递给控制器。
+- IPC 提前断开时立即报告结果未知。关闭会话先请求退出，强制回收前核对进程身份，失败时保留记录。
+
 ## [0.4.0] - 2026-11-14
 
 ### 新增

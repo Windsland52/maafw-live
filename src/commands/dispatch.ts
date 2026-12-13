@@ -10,6 +10,7 @@
  */
 import { parseArgs } from 'node:util'
 import { statSync } from 'node:fs'
+import { resolve } from 'node:path'
 import type { DaemonClient } from '../client/daemon.js'
 import { GLOBAL_OPTIONS, readGlobalFlags, type GlobalFlags } from '../flags.js'
 import {
@@ -29,7 +30,7 @@ function registry(): Promise<typeof import('./index.js')> {
 export interface DispatchEnv {
   /** 复用既有 daemon（命名会话 / REPL 注入）；一次性路径留空，由 withDaemon 现起现关。 */
   client?: DaemonClient
-  /** 命令看到的工作目录（一次性 CLI 是 --cwd 解析结果；会话侧是 serve 进程的 cwd） */
+  /** 解析命令自身 --cwd 的基准目录。 */
   cwd: string
 }
 
@@ -96,7 +97,11 @@ export async function planDispatch(argv: string[], env: DispatchEnv): Promise<Di
     return { cmd, flags: readGlobalFlags({}, env.cwd), result: fail('BAD_ARGUMENTS', message(e), `用法：${cmd.usage}`, EXIT.USAGE) }
   }
 
-  const flags = readGlobalFlags(parsed.values, env.cwd)
+  const cwd = typeof parsed.values.cwd === 'string' ? resolve(env.cwd, parsed.values.cwd) : env.cwd
+  const flags = readGlobalFlags(parsed.values, cwd)
+  if (parsed.values.cwd !== undefined && !isDirectory(cwd)) {
+    return { cmd, flags, result: fail('CWD_NOT_FOUND', '工作目录不存在：' + cwd, undefined, EXIT.ENV) }
+  }
 
   /* 预留旗标没有消费者：传了就退 2 而不是静默吞掉——"以为在试跑其实已经落盘"
    * 是 agent 最坏的失败模式。`--limit`/`--verbose` 例外：events 自己消费同名列；
@@ -127,7 +132,7 @@ export async function planDispatch(argv: string[], env: DispatchEnv): Promise<Di
     positionals: parsed.positionals,
     values: parsed.values,
     flags,
-    cwd: env.cwd,
+    cwd,
     ...(env.client ? { client: env.client } : {}),
   }
 

@@ -20,7 +20,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -61,7 +61,7 @@ function dropStubLog(name) {
 }
 
 /** 跑一次性 CLI，返回 stdout/stderr 与退出码。`logPath` 指定桩的记账文件（会话级复用）。 */
-async function runCli(args, logPath, timeoutMs = 30000) {
+async function runCli(args, logPath, timeoutMs = 30000, extraEnv = {}) {
     const dir = mkdtempSync(join(tmpdir(), 'maafw-sess-'))
     const child = spawn(process.execPath, [CLI, ...args], {
         env: {
@@ -71,6 +71,7 @@ async function runCli(args, logPath, timeoutMs = 30000) {
             MAAFW_LIVE_RUN_DIR: join(ISO_ROOT, 'daemon'),
             MAAFW_LIVE_NO_UPDATE_CHECK: '1',
             ...(logPath ? { MAAFW_STUB_LOG: logPath } : { MAAFW_STUB_LOG: join(dir, 'requests.jsonl') }),
+            ...extraEnv,
         },
         stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -259,4 +260,102 @@ test('connectArgsToArgv：布尔值只发裸旗标（--raw true 会把 true 当�
     ['--project', '/x', '--raw', '--no-pretask'])
   assert.deepEqual(connectArgsToArgv({ project: '/x', raw: false }), ['--project', '/x'],
     'false 不发：parseArgs 的布尔旗标没"显式 false"形态，发字符串反而是真值')
+})
+
+test('项目会话能直接 run 且只连接一次，--cwd 随调用传递，断开和切换设备后不复用旧项目', async t => {
+    const name = sessionName()
+    const { path: logPath, dir } = stubLogFor(name)
+    t.after(() => cleanup(name))
+    const project = join(dir, 'project')
+    mkdirSync(join(project, 'res'), { recursive: true })
+    const prep = join(project, 'prep.cjs')
+    const counter = join(project, 'prep.log')
+    writeFileSync(prep, "require('node:fs').appendFileSync(process.argv[2], 'x')")
+    writeFileSync(join(project, 'interface.json'), JSON.stringify({
+        interface_version: 2, name: 'review', controller: [{ name: 'C', type: 'Adb' }],
+        resource: [{ name: 'R', path: ['res'] }],
+        pretask: [{ name: 'prep', exec: process.execPath, args: [prep, counter] }],
+        task: [{ name: '启动', entry: 'StartUp' }],
+    }))
+    const invoke = (...args) => runCli([...args, '--session', name, '--json'], logPath, 30000, {
+        MAAFW_STUB_REPLIES: JSON.stringify({
+            device_list: [{ kind: 'adb', id: 'stub', name: 'Stub' }],
+            run: { record: { ok: true, entry: 'StartUp', status: 3000, nodes: [], timeoutMs: 0, durationMs: 1 } },
+        }),
+    })
+    const first = await invoke('repl', '--cwd', dir, '--project', 'project', '--cmd', 'stream start --fps 10')
+    assert.equal(first.code, 0, first.out)
+    const task = await invoke('run', '启动', '--timeout', '0')
+    assert.equal(task.code, 0, task.out)
+    const cmd = await invoke('repl', '--cmd', 'run StartUp --timeout 0')
+    assert.equal(cmd.code, 0, cmd.out)
+    const shot = await invoke('screencap', '--cwd', project, '--out', 'shot.png')
+    assert.equal(shot.code, 0, shot.out)
+    const next = await invoke('screencap', '--out', 'default.png')
+    assert.equal(next.code, 0, next.out)
+    assert.equal(readFileSync(counter, 'utf8'), 'x', '同一连接复用项目时不重跑 pretask')
+    const calls = () => readFileSync(logPath, 'utf8').trim().split(/\r?\n/).map(line => JSON.parse(line))
+    const log = calls()
+    assert.equal(log.filter(c => c.cmd === 'connect').length, 1)
+    assert.equal(log.filter(c => c.cmd === 'run').length, 2)
+    assert.equal(log.find(c => c.cmd === 'run').entry, 'StartUp')
+    assert.deepEqual(log.find(c => c.cmd === 'run').resourceDirs, [join(project, 'res')])
+    assert.deepEqual(log.filter(c => c.cmd === 'screencap').map(c => c.out),
+        [join(project, 'shot.png'), join(dir, 'default.png')])
+    assert.equal((await invoke('disconnect')).code, 0)
+    assert.equal((await invoke('run', '启动')).code, 2)
+    assert.equal((await invoke('connect', '--project', project)).code, 0)
+    assert.equal((await invoke('run', '启动')).code, 0)
+    assert.equal((await invoke('connect', '--kind', 'adb', '--target', 'other')).code, 0)
+    assert.equal((await invoke('run', '启动')).code, 2)
+    assert.equal(calls().filter(c => c.cmd === 'run').length, 3)
+    assert.equal((await invoke('repl', '--cmd', 'connect adb stub-second')).code, 0)
+    assert.equal((await invoke('connect', '--kind', 'adb', '--address', 'stub-third')).code, 0)
+    assert.deepEqual(calls().filter(c => c.cmd === 'connect').slice(-3).map(c => c.target),
+        ['other', 'stub-second', 'stub-third'])
+})
+
+test('转发命令也校验会话名，空字符串不退回一次性命令', async () => {
+    for (const name of ['../invalid', 'bad.name', '']) {
+        const r = await runCli(['probe', '--session=' + name, '--json'], null)
+        assert.equal(r.code, 2, r.out)
+        assert.equal(JSON.parse(r.out).error.code, 'BAD_ARGUMENTS')
+    }
+})
+
+test('收掉一个会话后，另一个常驻会话的 PID 和连接保持不变', async t => {
+    const [a, b] = [sessionName(), sessionName()]
+    const invoke = (name, ...args) => runCli([...args, '--session', name, '--json'], stubLogFor(name).path)
+    for (const name of [a, b]) {
+        t.after(() => cleanup(name))
+        const result = await invoke(name, 'repl', '--kind', 'adb', '--target', name, '--cmd', 'probe')
+        assert.equal(result.code, 0, result.out)
+    }
+    const status = async () => JSON.parse((await invoke(b, 'repl', '--session-status')).out).data
+    const before = await status()
+    const stopped = await invoke(a, 'repl', '--session-stop')
+    assert.equal(stopped.code, 0, stopped.out)
+    const second = await invoke(b, 'probe')
+    assert.equal(second.code, 0, second.out)
+    const after = await status()
+    assert.equal(after.alive, true)
+    assert.equal(after.pid, before.pid)
+    assert.equal(after.instanceId, before.instanceId)
+    const calls = readFileSync(stubLogFor(b).path, 'utf8').trim().split(/\r?\n/).map(line => JSON.parse(line))
+    assert.equal(calls.filter(c => c.cmd === 'connect').length, 1)
+})
+
+test('损坏的会话记录不会被转发、重建或当作已清理', async t => {
+    const name = sessionName()
+    const dir = join(homedir(), '.maafw-live', 'sessions', name)
+    const file = join(dir, 'meta.json')
+    mkdirSync(dir, { recursive: true })
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    writeFileSync(file, '{"pid":')
+    for (const args of [['probe'], ['repl', '--session-stop'], ['repl', '--cmd', 'probe']]) {
+        const result = await runCli([...args, '--session', name, '--json'], null)
+        assert.equal(result.code, 1, result.out)
+        assert.equal(JSON.parse(result.out).error.code, 'SESSION_META_INVALID')
+        assert.equal(readFileSync(file, 'utf8'), '{"pid":')
+    }
 })

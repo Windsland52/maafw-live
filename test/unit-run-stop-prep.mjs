@@ -27,11 +27,17 @@ function maaAvailable() {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
-async function until(fn, timeoutMs = 20000) {
-  const deadline = Date.now() + timeoutMs
+async function untilRunEvent(client, running, runlog, event) {
+  const deadline = Date.now() + 20000
+  let outcome
+  running.then(result => { outcome = JSON.stringify(result) }, err => { outcome = String(err) })
   for (;;) {
-    if (fn()) return
-    if (Date.now() > deadline) throw new Error('等待超时')
+    const events = readLog(runlog)
+    if (outcome !== undefined || Date.now() > deadline) {
+      assert.fail('等待 ' + event + ' 时' + (outcome === undefined ? '超时' : '任务已结束 ' + outcome) +
+        '\n事件 ' + JSON.stringify(events) + '\ndaemon 日志 ' + client.logTail(12).join('\n'))
+    }
+    if (events.some(x => x.event === event)) return
     await sleep(25)
   }
 }
@@ -89,7 +95,7 @@ test('准备阶段 stop：不 post_task，回执 stopped=true', async (t) => {
   })
   await client.init()
   const running = client.call('run', { resourceDir: resource, entry: 'Test', timeoutMs: 0 }, 30000)
-  await until(() => readLog(runlog).some((x) => x.event === 'capture'))
+  await untilRunEvent(client, running, runlog, 'capture')
   const stopReply = await client.call('run_stop', {}, 3000)
   const runReply = await running
   const events = readLog(runlog)
@@ -169,7 +175,7 @@ test('执行期手动 stop：即使 duration≥timeout 也是 run_stop', async (
   t.after(() => { try { client.close() } catch { /* ignore */ } })
   await client.init()
   const running = client.call('run', { resourceDir: resource, entry: 'Test', timeoutMs: 2000 }, 30000)
-  await until(() => readLog(runlog).some((x) => x.event === 'task-started'))
+  await untilRunEvent(client, running, runlog, 'task-started')
   const stopReply = await client.call('run_stop', {}, 3000)
   const runReply = await running
   assert.equal(stopReply.ok, true)

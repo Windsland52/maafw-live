@@ -26,7 +26,9 @@
  */
 import { createServer, connect, type Server, type Socket } from 'node:net'
 import { spawn, spawnSync } from 'node:child_process'
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs'
+import { setTimeout as delay } from 'node:timers/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { cliPackage } from '../pkg.js'
@@ -41,6 +43,7 @@ export function validSessionName(name: string): boolean {
 
 /** 会话目录：`~/.maafw-live/sessions/<name>/`（与 frames 同级，都是本工具的本地状态）。 */
 export function sessionDir(name: string): string {
+  if (!validSessionName(name)) throw new Error('非法会话名')
   return join(homedir(), '.maafw-live', 'sessions', name)
 }
 
@@ -69,6 +72,8 @@ export interface SessionMeta {
     connectArgs: Record<string, unknown>
     /** 起会话的 CLI 版本（npm test / npm install 升级后老会话仍跑旧 lib，版本钉进 meta 让"混版"可见） */
     cliVersion?: string
+    /** 每次启动重新分配。强制收尾前用它验证 PID 仍属于这次启动。 */
+    instanceId?: string
 }
 
 export function sessionMetaPath(name: string): string {
@@ -79,10 +84,23 @@ export function readSessionMeta(name: string): SessionMeta | null {
     const p = sessionMetaPath(name)
     if (!existsSync(p)) return null
     try {
-        return JSON.parse(readFileSync(p, 'utf8')) as SessionMeta
+        const meta = JSON.parse(readFileSync(p, 'utf8')) as SessionMeta
+        if (meta?.name !== name || meta.pipe !== sessionPipePath(name) || !Number.isSafeInteger(meta.pid) || meta.pid <= 0 ||
+            typeof meta.startedAt !== 'string' || !meta.startedAt ||
+            (meta.instanceId !== undefined && (typeof meta.instanceId !== 'string' || !/^[a-f0-9-]{36}$/.test(meta.instanceId))) ||
+            !meta.connectArgs || typeof meta.connectArgs !== 'object' || Array.isArray(meta.connectArgs)) return null
+        return meta
     } catch {
         return null
     }
+}
+
+/** 只有没有记录时才允许创建会话。损坏的记录可能仍对应一个运行中的进程。 */
+export function lookupSession(name: string): { meta: SessionMeta | null; failure?: CommandResult } {
+    const meta = readSessionMeta(name)
+    if (meta || !existsSync(sessionMetaPath(name))) return { meta }
+    return { meta, failure: fail('SESSION_META_INVALID', '会话记录无法读取或内容无效，已保留原文件',
+        '请检查 ' + sessionMetaPath(name), EXIT.FAIL) }
 }
 
 /** 进程还活着吗（`process.kill(pid, 0)` 不真发信号，只做存在性检查）。 */
@@ -108,6 +126,9 @@ export interface ServeRequest {
     kind?: 'line' | 'exec'
     line?: string
     argv?: string[]
+    /** exec 中解析相对路径的基准，省略时保持常驻端的工作目录。 */
+    cwd?: string
+    instanceId?: string
 }
 export interface ServeReply {
     id: number
@@ -152,7 +173,7 @@ export type SessionRequestClass = 'exclusive' | 'control' | 'observe'
 export interface SessionServerHandlers {
     classify(req: ServeRequest): SessionRequestClass | Promise<SessionRequestClass>
     onLine(line: string, reply: (r: ServeReplyInput) => void, out: (line: string) => void): void
-    onExec?(argv: string[], reply: (r: ServeReplyInput) => void, out: (line: string) => void): void
+    onExec?(argv: string[], reply: (r: ServeReplyInput) => void, out: (line: string) => void, cwd?: string): void
 }
 
 /**
@@ -179,7 +200,7 @@ export class SessionServer {
     /** 旧 line 异步命令的迟到输出：只归下一条 line/exclusive，不串给观测 */
     private readonly unclaimed: string[] = []
 
-    constructor(private readonly handlers: SessionServerHandlers) {}
+    constructor(private readonly handlers: SessionServerHandlers, private readonly instanceId?: string) {}
 
     /** 连接横幅等：第一条命令领取一次，与异步收尾分属两个队列。 */
     pushStartup(line: string): void {
@@ -257,6 +278,12 @@ export class SessionServer {
     }
 
     private async handle(req: ServeRequest, socket: Socket): Promise<void> {
+        if (req.instanceId && req.instanceId !== this.instanceId) {
+            const error = '会话已经切换，请重新获取会话状态'
+            socket.write(JSON.stringify({ id: req.id, ok: false, lines: [], error,
+                result: fail('SESSION_CHANGED', error, undefined, EXIT.FAIL) }) + '\n')
+            return
+        }
         let klass: SessionRequestClass = 'exclusive'
         try {
             klass = await this.handlers.classify(req)
@@ -286,7 +313,7 @@ export class SessionServer {
         const out = this.outFor(active)
         try {
             if (req.kind === 'exec' && this.handlers.onExec) {
-                this.handlers.onExec(req.argv ?? [], finish, out)
+                this.handlers.onExec(req.argv ?? [], finish, out, req.cwd)
             } else if (req.kind === 'exec') {
                 finish({ ok: false, code: 'SESSION_UNSUPPORTED', error: '这个常驻进程不支持 exec 请求（请重启会话）' })
             } else {
@@ -323,6 +350,10 @@ export class SessionServer {
                         let req: ServeRequest
                         try {
                             req = JSON.parse(raw) as ServeRequest
+                            if (!Number.isSafeInteger(req?.id) || (req.cwd !== undefined && typeof req.cwd !== 'string') ||
+                                (req.kind === 'exec' && (!Array.isArray(req.argv) || !req.argv.every(v => typeof v === 'string')))) {
+                                throw new Error('invalid request')
+                            }
                         } catch {
                             socket.write(JSON.stringify({ id: -1, ok: false, lines: [], code: 'BAD_JSON', error: '请求不是合法 JSON' }) + '\n')
                             continue
@@ -384,6 +415,15 @@ export class SessionTimeoutError extends Error {
     }
 }
 
+export class SessionIoError extends Error {
+    readonly code = 'SESSION_IO'
+    constructor(name: string, cause?: Error) {
+        super('会话 ' + name + ' 在收到回执前断开，执行结果未知，请先查状态，不要重复提交' +
+            (cause ? '：' + cause.message : ''), { cause })
+        this.name = 'SessionIoError'
+    }
+}
+
 let requestSeq = 0
 function nextRequestId(): number {
     requestSeq = (requestSeq + 1) % 1000
@@ -397,7 +437,10 @@ async function sendRequest(meta: SessionMeta, payload: Record<string, unknown>, 
         const sock = connect(meta.pipe)
         const id = nextRequestId()
         let buf = ''
+        let settled = false
         const done = (fn: () => void): void => {
+            if (settled) return
+            settled = true
             clearTimeout(timer)
             try {
                 sock.destroy()
@@ -412,7 +455,7 @@ async function sendRequest(meta: SessionMeta, payload: Record<string, unknown>, 
                 `用 maafw-live stop --session ${meta.name} 停止，或 frame status / events 查询；不要重复提交同一任务）`)))
         }, wait)
         sock.setEncoding('utf8')
-        sock.on('connect', () => sock.write(JSON.stringify({ id, ...payload }) + '\n'))
+        sock.on('connect', () => sock.write(JSON.stringify({ id, instanceId: meta.instanceId, ...payload }) + '\n'))
         sock.on('data', (chunk: string) => {
             buf += chunk
             let i
@@ -426,12 +469,15 @@ async function sendRequest(meta: SessionMeta, payload: Record<string, unknown>, 
                 } catch {
                     continue
                 }
-                if (rep.id !== id) continue
+                if (rep?.id !== id) continue
                 done(() => resolve(rep))
                 return
             }
         })
-        sock.on('error', (e) => done(() => reject(e)))
+        const disconnected = (e?: Error) => done(() => reject(new SessionIoError(meta.name, e)))
+        sock.once('error', disconnected)
+        sock.once('end', () => disconnected())
+        sock.once('close', () => disconnected())
     })
 }
 
@@ -450,8 +496,9 @@ export async function sendToSessionExec(
     meta: SessionMeta,
     argv: string[],
     timeoutMs: number,
+    cwd?: string,
 ): Promise<ServeReply> {
-    return await sendRequest(meta, { kind: 'exec', argv }, timeoutMs)
+    return await sendRequest(meta, { kind: 'exec', argv, cwd }, timeoutMs)
 }
 
 /** 起一个脱离父进程的常驻会话（`--session-serve` 模式）。
@@ -471,7 +518,8 @@ export function spawnSessionServer(name: string, cliEntry: string, connectArgs: 
     } catch {
         out = 'ignore'
     }
-    const args = [cliEntry, 'repl', '--session-serve', name, ...connectArgsToArgv(connectArgs)]
+    const instanceId = randomUUID()
+    const args = [cliEntry, 'repl', '--session-serve', name, '--session-id', instanceId, ...connectArgsToArgv(connectArgs)]
     const child = spawn(process.execPath, args, {
         detached: true,
         stdio: ['ignore', out, out],
@@ -491,6 +539,7 @@ export function spawnSessionServer(name: string, cliEntry: string, connectArgs: 
         pipe,
         startedAt: new Date().toISOString(),
         connectArgs,
+        instanceId,
         cliVersion: cliPackage().version,
     }
     writeFileSync(sessionMetaPath(name), JSON.stringify(meta, null, 2))
@@ -543,39 +592,70 @@ export async function waitPipeReady(pipe: string, timeoutMs: number): Promise<bo
     }
 }
 
-/** 收掉一条会话（清 meta 与目录，管道随进程退出消失）。
- * 进程树：server → daemon → agent（uv → venv-python → uv-python）。process.kill 只打
- * 第一层——daemon 来不及收摊就死，agent 树整体孤儿化（实测两层 python 残留）。
- * taskkill /T 按父链整棵收；uv 重 exec 出的中层会脱离父链漏掉，再补一刀：命令行带
- * agent/main.py 且父进程已死的全是孤儿（活会话的 agent 父链必健在，不会误伤）。 */
-export function stopSession(name: string): void {
-    const meta = readSessionMeta(name)
-    if (meta && pidAlive(meta.pid)) {
-        if (process.platform === 'win32') {
+/** 仅在管道无法正常关闭时使用。确认这次启动的随机标识，避免误杀复用 PID 的进程。 */
+function isOwnedServer(meta: SessionMeta): boolean {
+    if (!meta.instanceId || !/^[a-f0-9-]{36}$/.test(meta.instanceId)) return false
+    const check = process.platform === 'win32'
+        ? spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command',
+            '(Get-CimInstance Win32_Process -Filter "ProcessId=' + meta.pid + '").CommandLine'],
+            { encoding: 'utf8', timeout: 4000, windowsHide: true })
+        : spawnSync('ps', ['-ww', '-p', String(meta.pid), '-o', 'args='], { encoding: 'utf8', timeout: 4000 })
+    if (check.status !== 0) return false
+    const argv = check.stdout.trim().split(/\s+/)
+    const i = argv.indexOf('--session-serve')
+    return i > 0 && argv[i - 1] === 'repl' && argv[i + 1] === meta.name &&
+        argv[i + 2] === '--session-id' && argv[i + 3] === meta.instanceId
+}
+
+async function exited(pid: number, ms: number): Promise<boolean> {
+    const until = performance.now() + ms
+    while (pidAlive(pid)) {
+        if (performance.now() >= until) return false
+        await delay(50)
+    }
+    return true
+}
+
+/** 先请常驻端自行清理 daemon 和 agent。只清掉调用者读到的这一代会话。 */
+export async function stopSession(meta: SessionMeta, closing = false): Promise<CommandResult | undefined> {
+    const { name, pid } = meta
+    const failed = (reason: string) => fail('SESSION_STOP_FAILED', '会话 ' + name + ' 未能收尾：' + reason,
+        '请检查会话状态和 serve.log', EXIT.FAIL)
+    const unchanged = () => {
+        const current = readSessionMeta(name)
+        return current?.pid === pid && current.startedAt === meta.startedAt && current.instanceId === meta.instanceId
+    }
+    if (!unchanged()) return failed('会话记录已改变')
+    if (pidAlive(pid)) {
+        if (!closing) {
+            try { closing = (await sendToSession(meta, 'quit', 2000)).closing === true }
+            catch { /* 管道已断开时仍要核实进程是否已退出 */ }
+        }
+        if (!await exited(pid, closing ? 5000 : 250)) {
+            if (!unchanged() || !isOwnedServer(meta)) return failed('无法确认 pid ' + pid + ' 归属，保留现场')
             try {
-                spawnSync('taskkill', ['/pid', String(meta.pid), '/T', '/F'], { timeout: 10000 })
-            } catch {
-                try { process.kill(meta.pid) } catch { /* ignore */ }
+                if (process.platform === 'win32') {
+                    const r = spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { timeout: 8000, windowsHide: true })
+                    if (r.status !== 0 && pidAlive(pid)) return failed(r.error?.message ?? 'taskkill 退出码 ' + r.status)
+                } else process.kill(pid, 'SIGTERM')
+            } catch (e) {
+                if (pidAlive(pid)) return failed(String(e))
             }
-            try {
-                const ps = 'Get-CimInstance Win32_Process|Where-Object{$_.CommandLine -match \'agent/main\\.py\'}|' +
-                    'Where-Object{-not (Get-Process -Id $_.ParentProcessId -ErrorAction SilentlyContinue)}|' +
-                    'ForEach-Object{try{Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue}catch{}}'
-                spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 15000 })
-            } catch {
-                /* ignore */
-            }
-        } else {
-            try {
-                process.kill(meta.pid)
-            } catch {
-                /* ignore */
-            }
+            if (!await exited(pid, 2000)) return failed('进程仍然存活')
         }
     }
+    if (!unchanged()) return failed('会话记录已改变')
     try {
-        rmSync(sessionDir(name), { recursive: true, force: true })
-    } catch {
-        /* ignore */
+        const dir = sessionDir(name)
+        const pipe = sessionPipePath(name)
+        if (process.platform !== 'win32' && existsSync(pipe) && lstatSync(pipe).isSocket()) rmSync(pipe)
+        rmSync(join(dir, 'serve.log'), { force: true })
+        rmSync(sessionMetaPath(name), { force: true })
+        try { rmdirSync(dir) } catch (e) {
+            // 目录中有调用方放的其它文件时保留。
+            if ((e as NodeJS.ErrnoException).code !== 'ENOTEMPTY') throw e
+        }
+    } catch (e) {
+        return failed(String(e))
     }
 }

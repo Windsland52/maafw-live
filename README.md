@@ -58,7 +58,7 @@ npm link            # 之后可直接 maafw-live --help
 | `maafw-live events` | 查帧流事件（stable/change/run），每条带画面锚点与 retained 状态；`--watch <ms>` 自起帧流现场采集 |
 | `maafw-live run` | 运行 pipeline；项目模式合成 pipeline_override 四级链；`--timeout 0` 不自动停；退出码按任务级 `record.ok`；`--watch` 跟随日志（文件 / glob / 目录取最新一个，日更轮转不丢），`--watch-include`/`--watch-exclude` 正则筛行 |
 | `maafw-live stop` | 停止运行中的任务 |
-| `maafw-live click` / `swipe` / `key` / `keys` / `press` / `dbclick` / `scroll` / `move` / `text` | 输入注入（经 maafw 控制器本体；动作边界帧自动入 L0 锚区）。`click` 可带 `--expect-seq N` 或 `--expect-frame <hash>`：**画面已变就拒发输入**（FINDINGS 退出）——"我是在看到 seq=N 那帧后决定要点的"，帧变了按旧坐标点就是误触；`frame get` 回执的 `frameHash` 供取期望 hash |
+| `maafw-live click` / `swipe` / `key` / `keys` / `press` / `dbclick` / `scroll` / `move` / `text` | 经 maafw 控制器注入输入，回执附可用的动作前后截图。常驻会话内可用 `click --expect-seq N` 校验原图，或 `--expect-frame <hash>` 近似核对画面 |
 | `maafw-live reco` | 识别单测（子进程隔离）：`--param`/`--param-file`/`--sweep` 阈值扫描，`--node`/`--node-file` 整节点透传（V1/V2），`--node-name` 按资源原名跑（整条资源链含 attach），`--act` 识别拿框 → 真机执行动作半；给 `--image` 即离线评估，不连设备 |
 | `maafw-live roi-check` | ROI 验真：外来模板比对「本位置」与「偏移半周期」候选，分不出来时明确报 AMBIGUOUS（退出 3） |
 | `maafw-live roi-compare` | 候选集合比较：外来模板在 `--rois`/`--offsets`/`--scan` 生成的一批位置假设上排序，报 bestGap 与并列带 |
@@ -123,7 +123,16 @@ maafw-live repl --session m9a --session-stop
 ```
 
 - **首次起会话**用 `repl --session <name>`（可同时给 `--project` / `--kind` 等连接参数和 `--cmd`）；
-  之后同 name 的 `--session` 调用直接复用。会话进程死了会按 meta 里的连接参数自动重起。
+  之后用同名 `--session` 复用连接。普通命令转发时若会话进程已退出，会按记录的连接参数重启。
+- **复用项目**时，`run` 不带连接参数和 `--resource-dir` 即可使用当前项目，无需重连或重跑 pretask。
+  断开或切换连接后旧计划失效。转发命令默认沿用会话启动目录，显式 `--cwd` 只影响本次调用。
+- **保护点击**时，先在当前连接中用 `frame get` 查看画面，再用
+  `maafw-live click 100 200 --expect-seq 42 --session m9a` 核对所见帧。
+  点击前会重新截图，要求与第 42 帧的原图尺寸和 RGB 像素一致。原图被淘汰、截图失败或不匹配都拒绝点击。
+  `--expect-frame` 接受 `frame get` 的 64 位二进制 `frameHash`，它只反映分块明暗，可能漏掉细微变化。
+  重连或重启后请重新取帧，帧号只在所属 daemon 内有意义。
+- **会话断线**且未收到完整回执时，`SESSION_IO` 表示结果未知。请先查询任务状态，避免重复提交。
+  `--session-stop` 优先请求正常退出。无法确认进程归属时返回 `SESSION_STOP_FAILED` 并保留记录。
 - **长任务期间**：`stop` 不排在 run 回执后面，而是走独立控制通道直达 daemon；不带连接参数的
   `frame status` / `frame get`（已有缓存）/ 无 `--watch` 的 `events` 可并行读缓存，不触发新的
   连接、截图或起流。第二个 `run` / 输入命令忙时会得到 `SESSION_BUSY`，不会排队到任务结束才执行。
@@ -215,9 +224,9 @@ try {
 | 码 | 含义 |
 | --- | --- |
 | 0 | 正常完成，未发现问题（run 的任务级 `record.ok=true`） |
-| 1 | 命令自身失败（未预期异常、IO 错误）；**run 的任务失败**（`record.ok=false`，含超时被停止） |
+| 1 | 命令自身失败（未预期异常、IO 错误、控制器输入失败 `INPUT_FAILED`）；**run 的任务失败**（`record.ok=false`，含超时被停止） |
 | 2 | 参数 / 用法错误 |
-| 3 | 跑成了，但发现了问题：run 的**调用级**失败（未连接 / 资源缺失 / 已有任务在跑）、reco 识别未命中（含 `--act` 单测失败；`--sweep` / 多例里**任一例**未中就退 3，所以阈值扫描通常几乎必然 3）、crop / color / annotate / calibrate 的失败或警告、kf manifest / promote 失败、device 未发现设备、frame 取不到帧（帧流未开 / 环形缓冲为空）与**带 `roi` 时帧降级为小图**（`--src auto/full` 下 L0 已淘汰；显式 `--src ring` 与不带 `roi` 的整帧小图都是预期行为，不算）、wait **超时未成立**（"没等到"是观测结果，不是命令失败）、timing 采样未跑起来（资源缺失 / 任务没跑起来 / `--runs` 次全未成功）、`version --check` 查到新版、`skill --check` 检出已装副本漂移 |
+| 3 | 点击校验未通过（`EXPECT_FAILED`，未发送输入）、run 的**调用级**失败（未连接 / 资源缺失 / 已有任务在跑）、reco 识别未命中（含 `--act` 单测失败；`--sweep` / 多例里**任一例**未中就退 3，所以阈值扫描通常几乎必然 3）、crop / color / annotate / calibrate 的失败或警告、kf manifest / promote 失败、device 未发现设备、frame 取不到帧（帧流未开 / 环形缓冲为空）与**带 `roi` 时帧降级为小图**（`--src auto/full` 下 L0 已淘汰；显式 `--src ring` 与不带 `roi` 的整帧小图都是预期行为，不算）、wait **超时未成立**（"没等到"是观测结果，不是命令失败）、timing 采样未跑起来（资源缺失 / 任务没跑起来 / `--runs` 次全未成功）、`version --check` 查到新版、`skill --check` 检出已装副本漂移 |
 | 4 | 前置环境缺失 |
 
 关键是 **1 与 3 的区分**：1 是「没跑成」（含任务失败），3 是「跑成了但有问题」。任务级结果看
