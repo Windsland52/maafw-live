@@ -218,10 +218,12 @@ test('agent 桥接：stdout/stderr 落盘到 <runDir>/runs/agent-*.log 并在回
   assert.equal(r.ok, true)
   assert.ok(Array.isArray(r.logs) && r.logs.length === 1, '应返回 1 个日志路径')
   const logPath = r.logs[0]
-  assert.ok(logPath.startsWith(path.join(tmpDir, 'runs')), '日志应落在 <runDir>/runs 下')
+  const runsDir = path.join(tmpDir, 'runs')
+  const rel = path.relative(runsDir, logPath)
+  assert.ok(rel && !rel.startsWith('..') && !path.isAbsolute(rel), '日志应落在 <runDir>/runs 下')
 
-  childRef.stdout.emit('data', '当前主线进度: 12-1\n')
-  childRef.stderr.emit('data', 'stderr line\n')
+  childRef.stdout.emit('data', Buffer.from('当前主线进度: 12-1\n', 'utf8'))
+  childRef.stderr.emit('data', Buffer.from('stderr line\n', 'utf8'))
   const logStream = S.agentBind.clients[0].logStream
   const flushed = new Promise((resolve) => logStream.once('finish', resolve))
   await cleanupAgents()

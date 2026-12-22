@@ -1365,20 +1365,38 @@ async function killTree(child) {
   }
 }
 
+let _agentLogSeq = 0
+
 function openAgentLog(ident) {
   if (!S.runDir) return { logPath: null, logStream: null }
   try {
     const dir = path.join(S.runDir, 'runs')
     fs.mkdirSync(dir, { recursive: true })
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const seq = ++_agentLogSeq
     const safeIdent = String(ident || 'agent').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)
-    const logPath = path.join(dir, `agent-${stamp}-${safeIdent}.log`)
-    const logStream = fs.createWriteStream(logPath, { flags: 'a', encoding: 'utf8' })
+    const logPath = path.join(dir, `agent-${stamp}-${seq}-${safeIdent}.log`)
+    const logStream = fs.createWriteStream(logPath, { flags: 'a', encoding: 'utf8', mode: 0o600 })
     logStream.on('error', () => { /* 日志写入失败不影响 agent 桥接 */ })
     return { logPath, logStream }
   } catch (e) {
     return { logPath: null, logStream: null }
   }
+}
+
+async function closeAgentLog(child, logStream) {
+  if (!logStream) return
+  const streams = [child?.stdout, child?.stderr].filter((s) => s && typeof s.once === 'function' && s.readableEnded !== true && s.destroyed !== true)
+  if (streams.length) {
+    await Promise.race([
+      Promise.all(streams.map((s) => new Promise((resolve) => {
+        s.once('end', resolve)
+        s.once('close', resolve)
+      }))),
+      new Promise((resolve) => setTimeout(resolve, 200)),
+    ])
+  }
+  try { logStream.end() } catch (e) { /* ignore */ }
 }
 
 async function cleanupAgents() {
@@ -1392,7 +1410,7 @@ async function cleanupAgents() {
     await killTree(c.child)
     try { c.client.disconnect() } catch (e) { /* ignore */ }
     try { c.client.destroy() } catch (e) { /* ignore */ }
-    try { c.logStream?.end() } catch (e) { /* ignore */ }
+    await closeAgentLog(c.child, c.logStream)
   }
 }
 
@@ -1419,6 +1437,14 @@ async function setupAgents(res, decls, cwd, piEnv, sinks, maaMod, spawnFn) {
   const m = maaMod ?? loadMaa()
   const doSpawn = spawnFn ?? spawn
   const clients = []
+  const cleanupPartial = async () => {
+    for (const c of clients) {
+      await killTree(c.child)
+      try { c.client.disconnect() } catch (e) { /* ignore */ }
+      try { c.client.destroy() } catch (e) { /* ignore */ }
+      await closeAgentLog(c.child, c.logStream)
+    }
+  }
   /* sink 注册是桥接的另一半：只 bind_resource 时 agent 侧 context.tasker.controller /
    * context.tasker 发出的 reverse request 会带空 controller_id / 找不到 tasker，
    * 框架日志报 controller not found 后 custom action 挂起（实测：patrol 的 post_click
@@ -1449,6 +1475,7 @@ async function setupAgents(res, decls, cwd, piEnv, sinks, maaMod, spawnFn) {
       })
     } catch (e) {
       try { client.destroy() } catch (e2) { /* ignore */ }
+      await cleanupPartial()
       return { ok: false, error: 'agent 子进程启动失败：' + d.exec + '（' + String(e && e.message || e) + '）' }
     }
     const { logPath, logStream } = openAgentLog(ident)
@@ -1465,8 +1492,9 @@ async function setupAgents(res, decls, cwd, piEnv, sinks, maaMod, spawnFn) {
     try { client.bind_resource(res) } catch (e) {
       try { child.kill() } catch (e2) { /* ignore */ }
       try { client.destroy() } catch (e2) { /* ignore */ }
-      try { logStream?.end() } catch (e2) { /* ignore */ }
-      return { ok: false, error: 'agent 绑定资源失败：' + String(e && e.message || e) }
+      await closeAgentLog(child, logStream)
+      await cleanupPartial()
+      return { ok: false, error: 'agent 绑定资源失败：' + String(e && e.message || e) + (logPath ? '（完整日志：' + logPath + '）' : '') }
     }
     const sinksRegistered = []
     const sinkErrs = []
@@ -1500,7 +1528,8 @@ async function setupAgents(res, decls, cwd, piEnv, sinks, maaMod, spawnFn) {
       try { client.disconnect() } catch (e) { /* ignore */ }
       try { client.destroy() } catch (e) { /* ignore */ }
       try { child.kill() } catch (e) { /* ignore */ }
-      try { logStream?.end() } catch (e) { /* ignore */ }
+      await closeAgentLog(child, logStream)
+      await cleanupPartial()
       return { ok: false, error: 'agent ' + why + '：' + [d.exec, ...d.args].join(' ') + '；输出尾部：' + out.slice(-300) + (logPath ? '（完整日志：' + logPath + '）' : '') }
     }
     clients.push({ client, child, ident, name: [d.exec, ...d.args].join(' '), out, logPath, logStream })
