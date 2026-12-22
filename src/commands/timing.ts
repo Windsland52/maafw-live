@@ -135,6 +135,8 @@ export const timingCommand: Command = {
     option: { type: 'string', multiple: true },
   },
 
+  maxPositionals: (ctx) => (ctx.values.entry === undefined ? 1 : 0),
+
   async run(ctx): Promise<CommandResult> {
     const o = sessionOptions(ctx)
     const entry = (typeof ctx.values.entry === 'string' ? ctx.values.entry : ctx.positionals[0]) ?? undefined

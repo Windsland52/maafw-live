@@ -78,6 +78,7 @@ test('REPL 输入校验：keys 全非法时不发请求；非法 --duration 也�
   const { out, requests } = await runRepl([
     'keys',                       // 空参：至少一个正整数键码
     'keys xyz',                   // 非数字
+    'keys 17,abc',                // 有一个写错就整条不发
     'press 100 200 --duration abc', // 位置对、旗标非法
     'swipe 1 2',                  // 参数不够
     'quit',

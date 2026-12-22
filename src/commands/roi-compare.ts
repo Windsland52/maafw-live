@@ -21,6 +21,7 @@ import {
   aggregate, DEFAULT_GAP, fromOffsets, fromRois, fromScan, parseScan, sampleOf, scanInfo,
   type CandidateSet, type CompareItem, type FrameSize, type Offset, type Roi, type ScanAxis, type ScanSpec,
 } from '../runtime/roi-compare.js'
+import { numberList, numberOption, UsageError } from '../option-args.js'
 import { daemonFail, argPath } from './runtime.js'
 
 interface OffsetEntry {
@@ -29,37 +30,22 @@ interface OffsetEntry {
   abs?: Roi
 }
 
-function parseRois(raw: string): { value?: Roi[]; error?: string } {
-  const value: Roi[] = []
-  for (const part of raw.split(';')) {
-    const seg = part.trim()
-    if (!seg) continue
-    const nums = seg.split(',').map((x) => Number(x.trim()))
-    if (nums.length !== 4 || nums.some((n) => !Number.isFinite(n))) {
-      return { error: '--rois 每段要 4 个数字 x,y,w,h（段之间用 ; 隔开），不认识：' + seg }
-    }
-    value.push(nums)
-  }
-  if (!value.length) return { error: '--rois 是空的：至少给一个 x,y,w,h' }
-  return { value }
+/** `;` 分隔的各段；空段（多写的分号）忽略，一段都没有就是写错了。 */
+function segments(name: string, raw: string): string[] {
+  const list = raw.split(';').map((s) => s.trim()).filter(Boolean)
+  if (!list.length) throw new UsageError(name + ' 是空的')
+  return list
 }
 
-function parseOffsets(raw: string): { value?: OffsetEntry[]; error?: string } {
-  const value: OffsetEntry[] = []
-  for (const part of raw.split(';')) {
-    const seg = part.trim()
-    if (!seg) continue
-    const nums = seg.split(',').map((x) => Number(x.trim()))
-    if (nums.some((n) => !Number.isFinite(n)) || (nums.length !== 2 && nums.length !== 4)) {
-      return {
-        error: '--offsets 每段要 2 个数字 dx,dy（相对 --roi 的平移）或 4 个数字 x,y,w,h（当基准用），不认识：' + seg,
-      }
-    }
-    value.push(nums.length === 2 ? { dx: nums[0]!, dy: nums[1]! } : { dx: 0, dy: 0, abs: nums })
-  }
-  if (!value.length) return { error: '--offsets 是空的：至少给一个 dx,dy' }
-  return { value }
-}
+const parseRois = (raw: string): Roi[] =>
+  segments('--rois', raw).map((seg) => numberList('--rois', seg, 'x,y,w,h') as Roi)
+
+/** 每段是 dx,dy（相对 --roi 的平移）或 x,y,w,h（当基准用）。 */
+const parseOffsets = (raw: string): OffsetEntry[] => segments('--offsets', raw).map((seg) => {
+  if (seg.split(',').length === 4) return { dx: 0, dy: 0, abs: numberList('--offsets', seg, 'x,y,w,h') as Roi }
+  const [dx, dy] = numberList('--offsets', seg, 'dx,dy') as number[]
+  return { dx, dy }
+})
 
 const fmt = (n: number | null): string => (n === null ? '（无得分）' : String(Math.round(n * 1000) / 1000))
 
@@ -125,15 +111,7 @@ export const roiCompareCommand: Command = {
         '模板路径按资源目录的相对路径给，如 CritterCrash/P40/Leaders_30027.png', EXIT.USAGE)
     }
 
-    let base: Roi | undefined
-    const roiRaw = typeof ctx.values.roi === 'string' ? ctx.values.roi : undefined
-    if (roiRaw !== undefined) {
-      const nums = roiRaw.split(',').map((x) => Number(x.trim()))
-      if (nums.length !== 4 || nums.some((n) => !Number.isFinite(n))) {
-        return fail('BAD_ARGUMENTS', '--roi 需要 4 个数字：x,y,w,h（按 --image 的像素坐标给）', undefined, EXIT.USAGE)
-      }
-      base = nums
-    }
+    let base: Roi | undefined = numberList('--roi', ctx.values.roi, 'x,y,w,h')
 
     /* 候选来源三选一：多给不是"叠加"，是语义打架——明确报错，不猜哪个优先。 */
     const sources = (['rois', 'offsets', 'scan'] as const)
@@ -147,15 +125,13 @@ export const roiCompareCommand: Command = {
     }
     const source = sources[0]!
 
-    const thrRaw = typeof ctx.values.threshold === 'string' ? ctx.values.threshold : undefined
-    const threshold = thrRaw !== undefined ? Number(thrRaw) : undefined
-    if (thrRaw !== undefined && (!Number.isFinite(threshold) || threshold! < 0 || threshold! > 1)) {
+    const threshold = numberOption(ctx.values, 'threshold')
+    if (threshold !== undefined && threshold > 1) {
       return fail('BAD_ARGUMENTS', '--threshold 要在 [0,1]（TemplateMatch 的置信度门槛；缺省不做门槛断言）',
         undefined, EXIT.USAGE)
     }
-    const gapRaw = typeof ctx.values.gap === 'string' ? ctx.values.gap : undefined
-    const gap = gapRaw !== undefined ? Number(gapRaw) : DEFAULT_GAP
-    if (!Number.isFinite(gap) || gap < 0 || gap > 1) {
+    const gap = numberOption(ctx.values, 'gap') ?? DEFAULT_GAP
+    if (gap > 1) {
       return fail('BAD_ARGUMENTS', '--gap 要在 [0,1]（并列带宽度：最优与次优分差小于它就不下结论）', undefined, EXIT.USAGE)
     }
     /* 只认 TemplateMatch：`--target` 是必给的**模板**，而 OCR / ColorMatch 这些类型根本不读
@@ -175,14 +151,10 @@ export const roiCompareCommand: Command = {
     let scan: ScanSpec | undefined
     let build: (size?: FrameSize) => CandidateSet
     if (source === 'rois') {
-      const parsed = parseRois(ctx.values.rois as string)
-      if (parsed.error) return fail('BAD_ARGUMENTS', parsed.error, undefined, EXIT.USAGE)
-      const rois = parsed.value!
+      const rois = parseRois(ctx.values.rois as string)
       build = (size) => fromRois(rois, size)
     } else if (source === 'offsets') {
-      const parsed = parseOffsets(ctx.values.offsets as string)
-      if (parsed.error) return fail('BAD_ARGUMENTS', parsed.error, undefined, EXIT.USAGE)
-      const entries = parsed.value!
+      const entries = parseOffsets(ctx.values.offsets as string)
       let anchor: Roi | undefined
       let offsets: Offset[]
       if (base) {

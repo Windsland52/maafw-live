@@ -118,7 +118,7 @@ test('顶层 events --watch：窗口内没变化时，说清"静止不产生事�
 test('顶层 events：--watch 非正数时只报用法', async () => {
     const bad = await runCli(['events', '--watch', 'abc', ...CONNECT])
     assert.notEqual(bad.code, 0, '--watch 非数字应失败：' + bad.out)
-    assert.match(bad.out, /--watch 必须是正毫秒数/, bad.out)
+    assert.match(bad.out, /--watch 必须是/, bad.out)
 
     const zero = await runCli(['events', '--watch', '0', ...CONNECT])
     assert.notEqual(zero.code, 0, '--watch 0 应失败：' + zero.out)
@@ -127,7 +127,7 @@ test('顶层 events：--watch 非正数时只报用法', async () => {
 test('顶层 events：--limit / --since 非法时只报用法（不静默当默认值）', async () => {
     const bad = await runCli(['events', '--limit', 'abc', ...CONNECT])
     assert.notEqual(bad.code, 0, '--limit 非数字应失败：' + bad.out)
-    assert.match(bad.out, /--limit 必须是正整数/, bad.out)
+    assert.match(bad.out, /--limit 必须是/, bad.out)
 
     const bad2 = await runCli(['events', '--since', 'xyz', ...CONNECT])
     assert.notEqual(bad2.code, 0, '--since 非数字应失败：' + bad2.out)

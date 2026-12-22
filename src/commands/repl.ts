@@ -40,7 +40,7 @@ const EXEC_HEADS = new Set([
 ])
 import { CONNECT_OPTIONS, sessionOptions } from './runtime.js'
 import { dispatchArgv, planDispatch, sessionAccessOf } from './dispatch.js'
-import { parseOptionArgs } from '../option-args.js'
+import { numberList, parseInteger, parseNumber, parseOptionArgs } from '../option-args.js'
 import { cliPackage } from '../pkg.js'
 import { sessionVersionWarning } from '../runtime/session-forward.js'
 import {
@@ -149,7 +149,7 @@ function readFlagAll(tokens: string[], name: string): string[] {
 function nums(tokens: string[], from: number, count: number): number[] | null {
   const out: number[] = []
   for (let i = 0; i < count; i++) {
-    const n = Number(tokens[from + i])
+    const n = tokens[from + i]?.trim() ? Number(tokens[from + i]) : NaN
     if (!Number.isFinite(n)) return null
     out.push(n)
   }
@@ -160,8 +160,14 @@ function nums(tokens: string[], from: number, count: number): number[] | null {
 function numFlag(tokens: string[], name: string, def: number): number | null {
   const raw = readFlag(tokens, name)
   if (raw === undefined) return def
-  const n = Number(raw)
+  const n = raw.trim() ? Number(raw) : NaN
   return Number.isFinite(n) ? n : null
+}
+
+/** 可选的数字旗标：没给是 undefined，写错抛错（外层打印后继续收命令）。 */
+function readNumber(tokens: string[], name: string): number | undefined {
+  const raw = readFlag(tokens, name)
+  return raw === undefined ? undefined : parseNumber(name, raw)
 }
 
 /** reco 的 k=v 里**期望数组**的参数：单值写法（`roi=558,68,140,43`）必须落成数组。
@@ -280,6 +286,8 @@ function suggestHead(name: string, maxDistance = 3): string | undefined {
 
 export const replCommand: Command = {
   name: 'repl',
+  /* 命名会话下由自己拒绝：要指出"命令用 --cmd 传"，不是一句"多余" */
+  maxPositionals: (ctx) => (ctx.values.session === undefined ? 0 : Infinity),
   summary: '交互/管道会话：连接一次，后续命令复用同一个 daemon 与设备会话',
   usage: 'maafw-live repl [--project <dir>|--kind win32|adb|gamepad [--target ...]]\n' +
     '       maafw-live repl --session <name> [--cmd <命令>]…   命名常驻会话：首次起、之后复用（不必自建驱动）\n' +
@@ -325,9 +333,10 @@ export const replCommand: Command = {
       }
     }
 
+    /* 先校验参数再起 daemon：反过来写错参数会留下一个没人关的子进程 */
+    const o: SessionOptions = sessionOptions(ctx)
     const client = spawnDaemon()
     const out = (line: string): void => { process.stdout.write(line + '\n') }
-    const o: SessionOptions = sessionOptions(ctx)
     if (o.project || o.kind) {
       /* 起连 = 启动工作：pretask 要跑（--no-pretask 关）。项目 pretask 先于设备扫描，
        * "启动模拟器"类脚本冷启动也到得了（P0-2）。 */
@@ -435,8 +444,8 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
                 await ensureSession(client, {
                   kind: tokens[1],
                   target: tokens[2],
-                  ...(readFlag(tokens, '--short-side') ? { shortSide: Number(readFlag(tokens, '--short-side')) } : {}),
-                  ...(readFlag(tokens, '--long-side') ? { longSide: Number(readFlag(tokens, '--long-side')) } : {}),
+                  shortSide: readNumber(tokens, '--short-side'),
+                  longSide: readNumber(tokens, '--long-side'),
                   ...(tokens.includes('--raw') ? { rawSize: true } : {}),
                 })
               }
@@ -461,26 +470,18 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
             case 'stream': {
               const sub = tokens[1] ?? 'status'
               if (sub === 'start') {
-                const fps = readFlag(tokens, '--fps')
-                const scale = readFlag(tokens, '--scale')
-                const blockThresh = readFlag(tokens, '--block-thresh')
-                const changeGlobal = readFlag(tokens, '--change-global')
-                const l0Bytes = readFlag(tokens, '--l0-bytes')
                 /* 观测策略参数：l0-roll 决定"我有多久回看窗口"（默认 16 帧 ≈ 1.6s @10fps），
                  * max-frames 决定环形缓冲长度。协议本就支持，命令面必须可达——
                  * 不可达的参数会被调用方当成"没有"。 */
-                const maxFrames = readFlag(tokens, '--max-frames')
-                const l0Roll = readFlag(tokens, '--l0-roll')
-                const l0Anchor = readFlag(tokens, '--l0-anchor')
                 out(short(await act.streamStart(client, {
-                  ...(fps ? { fps: Number(fps) } : {}),
-                  ...(scale ? { scale: Number(scale) } : {}),
-                  ...(blockThresh ? { blockThresh: Number(blockThresh) } : {}),
-                  ...(changeGlobal ? { changeGlobal: Number(changeGlobal) } : {}),
-                  ...(l0Bytes ? { l0Bytes: Number(l0Bytes) } : {}),
-                  ...(maxFrames ? { maxFrames: Number(maxFrames) } : {}),
-                  ...(l0Roll ? { l0Roll: Number(l0Roll) } : {}),
-                  ...(l0Anchor ? { l0Anchor: Number(l0Anchor) } : {}),
+                  fps: readNumber(tokens, '--fps'),
+                  scale: readNumber(tokens, '--scale'),
+                  blockThresh: readNumber(tokens, '--block-thresh'),
+                  changeGlobal: readNumber(tokens, '--change-global'),
+                  l0Bytes: readNumber(tokens, '--l0-bytes'),
+                  maxFrames: readNumber(tokens, '--max-frames'),
+                  l0Roll: readNumber(tokens, '--l0-roll'),
+                  l0Anchor: readNumber(tokens, '--l0-anchor'),
                 })))
               } else if (sub === 'stop') out(short(await act.streamStop(client)))
               else out(short(await act.streamStatus(client)))
@@ -497,29 +498,13 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
                   + '）')
                 break
               }
-              /* 数值 flag 必须校验：`--timeout abc` 会变成 NaN 一路传下去，
-               * 客户端超时算成 NaN → 调用秒超时，看起来像"工具坏了"。 */
-              const numOr = (name: string): number | undefined | null => {
-                const raw = readFlag(tokens, name)
-                if (raw === undefined) return undefined
-                const n = Number(raw)
-                return Number.isFinite(n) ? n : null
-              }
-              const tmo = numOr('--timeout')
-              const qt = numOr('--quiet')
-              const thr = numOr('--threshold')
-              if (tmo === null || qt === null || thr === null) {
-                out('--timeout / --quiet / --threshold 必须是数字'
-                  + (tmo === null ? '（--timeout 收到 ' + JSON.stringify(readFlag(tokens, '--timeout')) + '）' : ''))
-                break
-              }
               const roiRaw = readFlag(tokens, '--roi')
               const r = await act.waitState(client, {
                 mode: modeRaw,
-                ...(tmo !== undefined ? { timeout: tmo } : {}),
-                ...(qt !== undefined ? { quiet: qt } : {}),
-                ...(thr !== undefined ? { threshold: thr } : {}),
-                ...(roiRaw ? { roi: roiRaw.split(',').map((x) => Number(x)) } : {}),
+                timeout: readNumber(tokens, '--timeout'),
+                quiet: readNumber(tokens, '--quiet'),
+                threshold: readNumber(tokens, '--threshold'),
+                roi: numberList('--roi', roiRaw, 'x,y,w,h'),
               })
               out(short(r, 500))
               break
@@ -527,7 +512,7 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
             case 'frame': {
               const roiRaw = readFlag(tokens, '--roi')
               const srcRaw = readFlag(tokens, '--src')
-              const seq = tokens[1] && !tokens[1].startsWith('--') ? Number(tokens[1]) : undefined
+              const seq = tokens[1] && tokens[1] !== 'diff' && !tokens[1].startsWith('--') ? parseInteger('seq', tokens[1]) : undefined
               if (tokens[1] === 'diff') {
                 /* 两帧在若干 ROI 上的差分：离散网格要的是"哪几格变了"，不是整帧 bbox。 */
                 const a = readFlag(tokens, '--a')
@@ -537,18 +522,14 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
                   out('用法：frame diff --a <seq> --b <seq> --rois "x,y,w,h;x,y,w,h"')
                   break
                 }
-                const rois = roisRaw.split(';').map((s) => s.split(',').map((x) => Number(x)))
-                if (rois.some((r) => r.length !== 4 || r.some((n) => !Number.isFinite(n)))) {
-                  out('--rois 每段要 4 个数字，段间用 ; 分隔')
-                  break
-                }
-                const d = await act.frameDiff(client, { a: Number(a), b: Number(b), rois })
+                const rois = roisRaw.split(';').map((s) => numberList('--rois', s, 'x,y,w,h') as number[])
+                const d = await act.frameDiff(client, { a: parseInteger('--a', a), b: parseInteger('--b', b), rois })
                 out(short(d, 900))
                 break
               }
               out(short(await act.frameGet(client, {
                 ...(seq !== undefined ? { seq } : {}),
-                ...(roiRaw ? { roi: roiRaw.split(',').map((x) => Number(x)) } : {}),
+                roi: numberList('--roi', roiRaw, 'x,y,w,h'),
                 ...(readFlag(tokens, '--out') ? { out: readFlag(tokens, '--out') } : {}),
                 ...(srcRaw ? { src: srcRaw as 'auto' | 'full' | 'ring' } : {}),
               })))
@@ -557,14 +538,13 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
             case 'color': {
               const roiRaw = readFlag(tokens, '--roi')
               out(short(await act.colorProbe(client, {
-                ...(roiRaw ? { roi: roiRaw.split(',').map((x) => Number(x)) } : {}),
+                roi: numberList('--roi', roiRaw, 'x,y,w,h'),
               }), 400))
               break
             }
             case 'crop': {
               const roiRaw = readFlag(tokens, '--roi')
               const pointRaw = readFlag(tokens, '--point')
-              const padRaw = readFlag(tokens, '--pad')
               /* --from-kf：源换成库内留存帧（跨会话可用）。解析走与一次性 CLI 同一份离线读侧。 */
               const kfId = readFlag(tokens, '--from-kf')
               let kfSource: act.CropKfSource | undefined
@@ -574,9 +554,9 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
                 kfSource = k.source
               }
               const ck = await act.tplCrop(client, {
-                ...(roiRaw ? { roi: roiRaw.split(',').map((x) => Number(x)) } : {}),
-                ...(pointRaw ? { point: pointRaw.split(',').map((x) => Number(x)) } : {}),
-                ...(padRaw ? { pad: Number(padRaw) } : {}),
+                roi: numberList('--roi', roiRaw, 'x,y,w,h'),
+                point: numberList('--point', pointRaw, 'x,y'),
+                pad: readNumber(tokens, '--pad'),
                 ...(readFlag(tokens, '--out') ? { out: readFlag(tokens, '--out') } : {}),
                 ...(kfSource ? { kfSource, cross: false } : {}),
                 ...(readFlag(tokens, '--resource-dir')
@@ -613,7 +593,7 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
                 ...(somKf ? { kfSource: somKf } : {}),
                 ...(somLimit !== undefined ? { somLimit } : {}),
                 ...(somRatio !== undefined ? { somMaxAreaRatio: somRatio } : {}),
-                ...(readFlag(tokens, '--roi') ? { roi: String(readFlag(tokens, '--roi')).split(',').map((x) => Number(x)) } : {}),
+                roi: numberList('--roi', readFlag(tokens, '--roi'), 'x,y,w,h'),
                 ...(readFlag(tokens, '--resource-dir')
                   ? { resourceDir: readFlag(tokens, '--resource-dir') }
                   : (state.plan?.resource?.paths.length ? { resourceDir: state.plan.resource.paths[0] } : {})),
@@ -814,7 +794,7 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
             }
             case 'click': {
               const { result } = await dispatchArgv(tokens, { client, cwd: process.cwd() })
-              if (result.error) out(result.error.message.replace('用法：maafw-live click', '用法：click'))
+              if (result.error) out([result.error.message, result.error.hint?.replace('用法：maafw-live click', '用法：click')].filter(Boolean).join('\n  '))
               else if (result.data) out(short(result.data))
               else for (const line of result.human ?? []) out(line)
               break
@@ -828,11 +808,7 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
               const viaRaw = readFlag(tokens, '--via')
               let via: number[][] | undefined
               if (viaRaw) {
-                via = viaRaw.split(';').map((s) => s.split(',').map((x) => Number(x)))
-                if (via.some((p) => p.length !== 2 || p.some((n) => !Number.isFinite(n)))) {
-                  out('--via 每段要 2 个数字（x,y），段间用 ; 分隔')
-                  break
-                }
+                via = viaRaw.split(';').map((s) => numberList('--via', s, 'x,y') as number[])
               }
               out(short(await act.input(client, {
                 kind: 'swipe', x1: a[0], y1: a[1], x2: a[2], y2: a[3], duration,
@@ -862,10 +838,9 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
               break
             }
             case 'keys': {
-              /* 键码只保留正整数：与 CLI/daemon 同一条口径，空集合直接报用法 */
-              const codes = String(tokens[1] ?? '').split(/[+,]/)
-                .map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n > 0)
-              if (!codes.length) { out('用法：keys <code[,code+...]>（至少一个正整数键码，如 17,67）'); break }
+              /* 有一个不是正整数就整条不发：只发剩下的会变成另一个组合键 */
+              const codes = String(tokens[1] ?? '').split(/[+,]/).map((s) => Number(s.trim()))
+              if (codes.some((n) => !Number.isInteger(n) || n <= 0)) { out('用法：keys <code[,code+...]>（至少一个正整数键码，如 17,67）'); break }
               out(short(await act.input(client, { kind: 'keys', codes })))
               break
             }
@@ -967,11 +942,7 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
                 if (k.error) { out(k.error); break }
                 kfSource = k.source
               }
-              const seqNum = seqRaw === undefined ? undefined : Number(seqRaw)
-              if (seqRaw !== undefined && !Number.isFinite(seqNum)) {
-                out('--seq 必须是数字（收到 ' + JSON.stringify(seqRaw) + '）')
-                break
-              }
+              const seqNum = seqRaw === undefined ? undefined : parseInteger('--seq', seqRaw)
               const nodeSource = node !== undefined || nodeName !== undefined
               const r = await act.recoTest(client, {
                 ...resources, type,
@@ -1162,6 +1133,9 @@ async function runNamedSession(name: string, ctx: CommandContext): Promise<Comma
     }
   }
 
+  /* 连接参数写错要在这里退 2：交给常驻进程的话它启动即退，这边只会等满就绪时限再报"不可连" */
+  sessionOptions(ctx)
+
   /* 起会话：把本次的连接参数原样交给常驻进程（同一套 CLI 旗标，不另造参数面） */
   let meta = existing
   if (!meta || !pidAlive(meta.pid)) {
@@ -1317,6 +1291,8 @@ async function runNamedSession(name: string, ctx: CommandContext): Promise<Comma
 export function replToArgv(line: string): string[] | null {
   const t = tokenize(line)
   const head = t[0] ?? ''
+  /** 可选的位置参数换成 CLI 的选项 */
+  const asOption = (flag: string): string[] => t[1] !== undefined && !t[1].startsWith('-') ? [head, flag, ...t.slice(1)] : t
   switch (head) {
     case 'connect': {
       if (t[1] === 'project') {
@@ -1334,14 +1310,16 @@ export function replToArgv(line: string): string[] | null {
       if (t[1]?.startsWith('--')) return t
       return null
     }
-    case 'wait':
-      if (t[1] === 'stable' || t[1] === 'change') return ['wait', '--mode', t[1], ...t.slice(2)]
-      return null
     case 'frame':
       /* `frame diff` 只在 REPL 里有（顶层 frame 命令没有 diff 子命令）：留 line 路径，
        * 不能翻成 argv 交给 dispatchArgv，否则 `--cmd "frame diff ..."` 会报未知子命令。 */
       if (t[1] === 'diff') return null
-      return t
+      /* REPL 里 `frame [seq] --out …` 就是取帧；不补 get 会落到 status，看似成功却没有图 */
+      return t[1] !== 'get' && t[1] !== 'status' && (/^\d+$/.test(t[1] ?? '') || t.some((x) => /^--(roi|out|src)(=|$)/.test(x)))
+        ? ['frame', 'get', ...t.slice(1)] : t
+    case 'device': return asOption('--kind')
+    case 'screencap': return asOption('--out')
+    case 'events': return asOption('--limit')
     case 'help': case 'quit': case 'exit': case 'stream': case 'logs': case 'repl':
       return null
     default:

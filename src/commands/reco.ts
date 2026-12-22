@@ -14,6 +14,7 @@ import { recoTest, withDaemon, type CropKfSource } from '../runtime/actions.js'
 import { defaultFramesDir, resolveFrame, type KfRecord } from '../runtime/keyframes.js'
 import { readNodeFile, readParamFile } from '../runtime/node-source.js'
 import { ocrModelStatus } from '../runtime/ocr-model.js'
+import { integerOption } from '../option-args.js'
 import { roiOutOfBounds } from '../runtime/reco-args.js'
 import { describeMisses, type RecoResultLike } from '../runtime/reco-verdict.js'
 import { describeSession, ensureSession, offlineResource, type SessionState } from '../runtime/session.js'
@@ -136,8 +137,7 @@ export const recoCommand: Command = {
      * 而不是文件路径（否则一路走到 ENOENT，实测踩过）。规范入口仍是 --from-kf。 */
     const kfFromImage = imageRaw?.startsWith('kf:') === true ? imageRaw : undefined
     const image = kfFromImage ? undefined : argPath(ctx, imageRaw)
-    const seqRaw = str('seq')
-    const seq = seqRaw !== undefined ? Number(seqRaw) : undefined
+    const seq = integerOption(ctx.values, 'seq')
     const act = ctx.values.act === true
 
     /* ── 节点来源：三者互斥（测的是同一个位置，同时给只能有一个生效，那就不该"看起来都生效"） ── */

@@ -79,7 +79,7 @@ export function clampWaitMs(ms: unknown, fallback: number = TASK_DEFAULT_MS): nu
  * 调用方应报 BAD_ARGUMENTS，不能把 NaN 或 Infinity 传给 daemon/setTimeout。
  */
 export function parseTaskTimeoutMs(raw: unknown, fallback: number = TASK_DEFAULT_MS): number | null {
-  if (raw === undefined || raw === null || raw === '') return fallback
+  if (raw === undefined || raw === null) return fallback
   const v = validDurationMs(raw)
   if (v === null || v > TIMER_MAX_MS) return null
   return v

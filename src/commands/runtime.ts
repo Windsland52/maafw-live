@@ -9,7 +9,7 @@ import { watchLogs, type WatchStats } from '../runtime/log-watch.js'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { defaultRunDir, DaemonCallError } from '../client/daemon.js'
 import { EXIT, fail, type Command, type CommandResult, type ExitCode } from '../protocol.js'
-import { parseOptionArgs } from '../option-args.js'
+import { integerOption, numberList, numberOption, parseInteger, parseOptionArgs } from '../option-args.js'
 import * as act from '../runtime/actions.js'
 import { withDaemon } from '../runtime/actions.js'
 import { currentSession, describeSession, disconnectSession, ensureSession, SessionError, type SessionOptions, type SessionState } from '../runtime/session.js'
@@ -49,10 +49,6 @@ export function argPath(ctx: { cwd: string }, v: string | undefined): string | u
 
 export function sessionOptions(ctx: { values: Record<string, unknown>; cwd: string }): SessionOptions {
   const values = ctx.values
-  const num = (k: string): number | undefined => {
-    const v = values[k]
-    return typeof v === 'string' && v !== '' ? Number(v) : undefined
-  }
   const str = (k: string): string | undefined => (typeof values[k] === 'string' ? (values[k] as string) : undefined)
   return {
     project: argPath(ctx, str('project')),
@@ -63,8 +59,8 @@ export function sessionOptions(ctx: { values: Record<string, unknown>; cwd: stri
     address: str('address'),
     kind: str('kind'),
     target: str('target'),
-    shortSide: num('short-side'),
-    longSide: num('long-side'),
+    shortSide: integerOption(values, 'short-side'),
+    longSide: integerOption(values, 'long-side'),
     rawSize: values.raw === true,
     ...(values['no-pretask'] === true ? { pretask: false } : {}),
   }
@@ -342,26 +338,11 @@ export const eventsCommand: Command = {
 
   async run(ctx): Promise<CommandResult> {
     const o = sessionOptions(ctx)
-    const rawLimit = ctx.values.limit
-    const limit = typeof rawLimit === 'string' ? Number(rawLimit) : 20
-    if (!Number.isFinite(limit) || limit <= 0) {
-      return fail('BAD_ARGUMENTS', '--limit 必须是正整数', undefined, EXIT.USAGE)
-    }
-    const rawSince = ctx.values.since
-    const since = typeof rawSince === 'string' ? Number(rawSince) : undefined
-    if (rawSince !== undefined && !Number.isFinite(since)) {
-      return fail('BAD_ARGUMENTS', '--since 必须是数字（seq）', undefined, EXIT.USAGE)
-    }
-    const rawWatch = ctx.values.watch
-    const watch = typeof rawWatch === 'string' ? Number(rawWatch) : undefined
-    if (rawWatch !== undefined && (!Number.isFinite(watch) || (watch as number) <= 0)) {
-      return fail('BAD_ARGUMENTS', '--watch 必须是正毫秒数', undefined, EXIT.USAGE)
-    }
-    const rawFps = ctx.values.fps
-    const fps = typeof rawFps === 'string' ? Number(rawFps) : undefined
-    if (rawFps !== undefined && (!Number.isFinite(fps) || (fps as number) <= 0)) {
-      return fail('BAD_ARGUMENTS', '--fps 必须是正数', undefined, EXIT.USAGE)
-    }
+    const limit = integerOption(ctx.values, 'limit') ?? 20
+    const since = integerOption(ctx.values, 'since', 0)
+    const watch = integerOption(ctx.values, 'watch')
+    const fps = numberOption(ctx.values, 'fps')
+    if (fps === 0) return fail('BAD_ARGUMENTS', '--fps 必须是正数', undefined, EXIT.USAGE)
     try {
       return await withDaemon(ctx, async (client) => {
         const s = await ensureSession(client, o)
@@ -412,6 +393,7 @@ export const frameCommand: Command = {
   usage: 'maafw-live frame status | maafw-live frame get [seq] [--roi x,y,w,h] [--out <png>] [--src auto|full|ring]\n' +
     '        --src full 强制要控制器分辨率原图（L0 已淘汰则报错，绝不给缩小图冒充）',
   options: { ...CONNECT_OPTIONS, roi: { type: 'string' }, out: { type: 'string' }, src: { type: 'string' } },
+  maxPositionals: (ctx) => (ctx.positionals[0] === 'get' ? 2 : 1),
   /* frame status / 已有缓存的 frame get 是只读观测；带连接参数时 ensureSession 会连接设备，
    * 不能算观测。未知子命令保持独占（保守）。 */
   sessionAccess: (ctx) => {
@@ -438,17 +420,8 @@ export const frameCommand: Command = {
       return fail('BAD_ARGUMENTS', '用法：maafw-live frame status | maafw-live frame get [seq]', undefined, EXIT.USAGE)
     }
 
-    const rawSeq = ctx.positionals[1]
-    const seq = rawSeq !== undefined ? Number(rawSeq) : undefined
-    if (rawSeq !== undefined && !Number.isFinite(seq)) {
-      return fail('BAD_ARGUMENTS', 'seq 必须是数字', undefined, EXIT.USAGE)
-    }
-    const roi = typeof ctx.values.roi === 'string'
-      ? ctx.values.roi.split(',').map((x) => Number(String(x).trim()))
-      : undefined
-    if (roi && (roi.length !== 4 || roi.some((n) => !Number.isFinite(n)))) {
-      return fail('BAD_ARGUMENTS', '--roi 需要 4 个数字：x,y,w,h（控制器分辨率坐标，与 pipeline 的 roi 同空间）', undefined, EXIT.USAGE)
-    }
+    const seq = ctx.positionals[1] === undefined ? undefined : parseInteger('seq', ctx.positionals[1])
+    const roi = numberList('--roi', ctx.values.roi, 'x,y,w,h')
     const out = argPath(ctx, typeof ctx.values.out === 'string' ? ctx.values.out : undefined)
     const srcRaw = typeof ctx.values.src === 'string' ? ctx.values.src.toLowerCase() : 'auto'
     if (!['auto', 'full', 'ring'].includes(srcRaw)) {
@@ -491,6 +464,7 @@ export const waitCommand: Command = {
    * 两种结果都是假信号（P0-3 L4） */
   requiresSession: true,
   summary: '等状态谓词成立：stable=画面静下来 / change=画面动了（取代硬睡时钟）',
+  maxPositionals: 1,
   usage: 'maafw-live wait stable|change [--timeout ms] [--quiet ms] [--roi x,y,w,h] [--threshold n]\n' +
     '        超时不算命令失败（ok=true, satisfied=false, 退出码 3）——"没等到"是观测结果',
   options: {
@@ -509,24 +483,10 @@ export const waitCommand: Command = {
     }
     const mode = modeRaw
     const o = sessionOptions(ctx)
-    const timeout = ctx.values.timeout !== undefined ? Number(ctx.values.timeout) : undefined
-    if (timeout !== undefined && !Number.isFinite(timeout)) {
-      return fail('BAD_ARGUMENTS', '--timeout 必须是毫秒数', undefined, EXIT.USAGE)
-    }
-    const quiet = ctx.values.quiet !== undefined ? Number(ctx.values.quiet) : undefined
-    if (quiet !== undefined && !Number.isFinite(quiet)) {
-      return fail('BAD_ARGUMENTS', '--quiet 必须是毫秒数', undefined, EXIT.USAGE)
-    }
-    const threshold = ctx.values.threshold !== undefined ? Number(ctx.values.threshold) : undefined
-    if (threshold !== undefined && !Number.isFinite(threshold)) {
-      return fail('BAD_ARGUMENTS', '--threshold 必须是数字', undefined, EXIT.USAGE)
-    }
-    const roi = typeof ctx.values.roi === 'string'
-      ? ctx.values.roi.split(',').map((x) => Number(String(x).trim()))
-      : undefined
-    if (roi && (roi.length !== 4 || roi.some((n) => !Number.isFinite(n)))) {
-      return fail('BAD_ARGUMENTS', '--roi 需要 4 个数字：x,y,w,h', undefined, EXIT.USAGE)
-    }
+    const timeout = numberOption(ctx.values, 'timeout')
+    const quiet = numberOption(ctx.values, 'quiet')
+    const threshold = numberOption(ctx.values, 'threshold')
+    const roi = numberList('--roi', ctx.values.roi, 'x,y,w,h')
     try {
       return await withDaemon(ctx, async (client) => {
         await ensureSession(client, o)
@@ -585,6 +545,9 @@ export const runCommand: Command = {
     'watch-exclude': { type: 'string', multiple: true },
   },
 
+  /* 入口可以写成位置参数；已用 --entry 给了就不再收 */
+  maxPositionals: (ctx) => (ctx.values.entry === undefined ? 1 : 0),
+
   async run(ctx): Promise<CommandResult> {
     const o = sessionOptions(ctx)
     const entry = (typeof ctx.values.entry === 'string' ? ctx.values.entry : ctx.positionals[0]) ?? undefined
@@ -612,6 +575,7 @@ export const runCommand: Command = {
     if (timeoutMs === null) {
       return fail('BAD_ARGUMENTS', '--timeout 必须是有限非负毫秒数（NaN / 负值 / 溢出都拒绝）', undefined, EXIT.USAGE)
     }
+    const watchInterval = integerOption(ctx.values, 'watch-interval') ?? 2000
     const presetName = typeof ctx.values.preset === 'string' ? ctx.values.preset : null
     const parsedOptions = parseOptionArgs(ctx.values.option)
     if (parsedOptions.error) {
@@ -689,7 +653,6 @@ export const runCommand: Command = {
           const watchEntries = (Array.isArray(watchRaw) ? watchRaw : watchRaw === undefined ? [] : [watchRaw])
             .filter((x): x is string => typeof x === 'string' && x.length > 0)
             .map((x) => (isAbsolute(x) ? x : resolve(ctx.cwd, x)))
-          const watchInterval = Number(ctx.values['watch-interval'] ?? 2000)
           /* include/exclude 正则：编译失败直接报 BAD_ARGUMENTS，不静默当无过滤跑 */
           const watchInclude = (Array.isArray(ctx.values['watch-include']) ? ctx.values['watch-include'] : ctx.values['watch-include'] === undefined ? [] : [ctx.values['watch-include']])
             .filter((x): x is string => typeof x === 'string')
@@ -705,7 +668,7 @@ export const runCommand: Command = {
           }
           const watcher = watchEntries.length
             ? watchLogs(
-                { entries: watchEntries, intervalMs: Number.isFinite(watchInterval) ? watchInterval : 2000, include: includeRes, exclude: excludeRes },
+                { entries: watchEntries, intervalMs: watchInterval, include: includeRes, exclude: excludeRes },
                 (lines) => {
                   /* 直写 stdout：--json 模式下也会混进人类可读行，所以下面的信封里另给 watch 统计，
                    * 并在 --json 时把人类行改走 stderr（stdout 只留信封）。 */

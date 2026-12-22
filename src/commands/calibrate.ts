@@ -5,6 +5,7 @@
 import { EXIT, fail, type Command, type CommandResult } from '../protocol.js'
 import { calibrate, withDaemon } from '../runtime/actions.js'
 import { describeSession, ensureSession } from '../runtime/session.js'
+import { integerOption, numberOption } from '../option-args.js'
 import { CONNECT_OPTIONS, daemonFail, sessionOptions } from './runtime.js'
 
 export const calibrateCommand: Command = {
@@ -19,14 +20,8 @@ export const calibrateCommand: Command = {
     if (!o.project && !o.kind) {
       return fail('BAD_ARGUMENTS', '校准要设备：给 --project <dir>（推荐）或 --kind win32|adb|gamepad', undefined, EXIT.USAGE)
     }
-    const frames = typeof ctx.values.frames === 'string' ? Number(ctx.values.frames) : undefined
-    if (frames !== undefined && !Number.isFinite(frames)) {
-      return fail('BAD_ARGUMENTS', '--frames 必须是数字（6..60，默认 24）', undefined, EXIT.USAGE)
-    }
-    const interval = typeof ctx.values.interval === 'string' ? Number(ctx.values.interval) : undefined
-    if (interval !== undefined && !Number.isFinite(interval)) {
-      return fail('BAD_ARGUMENTS', '--interval 必须是毫秒数（默认 300）', undefined, EXIT.USAGE)
-    }
+    const frames = integerOption(ctx.values, 'frames')
+    const interval = numberOption(ctx.values, 'interval')
     try {
       return await withDaemon(ctx, async (client) => {
         const s = await ensureSession(client, o)

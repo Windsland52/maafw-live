@@ -8,11 +8,12 @@
  * 与入口（index.ts main）的分工：这里只做"argv 落到哪个命令、给它什么 ctx、拿回什么结果"；
  * 顶层 help/version/建议、--session 转发、emit 输出是入口的事，不在这里。
  */
-import { parseArgs } from 'node:util'
+import { parseArgs, type ParseArgsOptionsConfig } from 'node:util'
 import { statSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { DaemonClient } from '../client/daemon.js'
 import { GLOBAL_OPTIONS, readGlobalFlags, type GlobalFlags } from '../flags.js'
+import { UsageError } from '../option-args.js'
 import {
   EXIT, fail, type Command, type CommandContext, type CommandResult, type SessionAccess,
 } from '../protocol.js'
@@ -58,6 +59,18 @@ function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
 }
 
+/** 负数位置参数的记号：parseArgs 会把 `-120` 拆成短选项，加上它就不以 `-` 开头了。 */
+const NEGATIVE = '\u0000'
+
+/** 给独立的 `-数字` 打记号。紧跟取值选项的不动，那是选项的值，由 parseArgs 自己判。 */
+function markNegatives(args: string[], options: ParseArgsOptionsConfig): string[] {
+  return args.map((a, i) => {
+    if (!/^-\.?\d/.test(a)) return a
+    const prev = args[i - 1]
+    return prev?.startsWith('--') && options[prev.slice(2)]?.type === 'string' ? a : NEGATIVE + a
+  })
+}
+
 /**
  * 把一条 argv 解析成"该跑哪个命令、给它什么 ctx"。永不抛异常：BAD_ARGUMENTS /
  * UNKNOWN_COMMAND / SESSION_REQUIRED / FLAG_NOT_IMPLEMENTED 都收敛成 CommandResult。
@@ -88,11 +101,12 @@ export async function planDispatch(argv: string[], env: DispatchEnv): Promise<Di
   let parsed: { values: Record<string, unknown>; positionals: string[] }
   try {
     parsed = parseArgs({
-      args: argv.slice(1),
+      args: markNegatives(argv.slice(1), options),
       options,
       allowPositionals: true,
       strict: true,
     }) as { values: Record<string, unknown>; positionals: string[] }
+    parsed.positionals = parsed.positionals.map((v) => (v.startsWith(NEGATIVE) ? v.slice(1) : v))
   } catch (e) {
     return { cmd, flags: readGlobalFlags({}, env.cwd), result: fail('BAD_ARGUMENTS', message(e), `用法：${cmd.usage}`, EXIT.USAGE) }
   }
@@ -136,6 +150,15 @@ export async function planDispatch(argv: string[], env: DispatchEnv): Promise<Di
     ...(env.client ? { client: env.client } : {}),
   }
 
+  const max = (typeof cmd.maxPositionals === 'function' ? cmd.maxPositionals(ctx) : cmd.maxPositionals) ?? 0
+  if (ctx.positionals.length > max) {
+    return {
+      cmd, flags,
+      result: fail('BAD_ARGUMENTS', '多余的位置参数：' + ctx.positionals.slice(max).map((v) => JSON.stringify(v)).join(' ') +
+        '（' + cmd.name + (max ? ' 这里最多收 ' + max + ' 个）' : ' 不收位置参数）'), '用法：' + cmd.usage, EXIT.USAGE),
+    }
+  }
+
   /* requiresSession 闸门：一次性形态（env.client 为空）下跑的是刚起的空 daemon，
    * 这类命令只能给出假信号（stop 停空 daemon 回 ok、frame get 恒 NO_FRAME）——
    * 退 2 + 指路，比"看起来成功了"安全得多。会话内（env.client 已注入）天然放行。 */
@@ -170,6 +193,9 @@ export async function dispatchArgv(argv: string[], env: DispatchEnv): Promise<Di
   try {
     return { cmd: plan.cmd, flags: plan.flags, result: await plan.cmd.run(plan.ctx) }
   } catch (e) {
+    if (e instanceof UsageError) {
+      return { cmd: plan.cmd, flags: plan.flags, result: fail('BAD_ARGUMENTS', e.message, '用法：' + plan.cmd.usage, EXIT.USAGE) }
+    }
     return {
       cmd: plan.cmd, flags: plan.flags,
       result: fail('UNEXPECTED', message(e), '这是未预期异常，请把 --json 输出一并反馈', EXIT.FAIL),
