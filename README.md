@@ -125,7 +125,8 @@ maafw-live repl --session m9a --session-stop
 - **首次起会话**用 `repl --session <name>`（可同时给 `--project` / `--kind` 等连接参数和 `--cmd`）；
   之后用同名 `--session` 复用连接。普通命令转发时若会话进程已退出，会按记录的连接参数重启。
 - **复用项目**时，`run` 不带连接参数和 `--resource-dir` 即可使用当前项目，无需重连或重跑 pretask。
-  断开或切换连接后旧计划失效。转发命令默认沿用会话启动目录，显式 `--cwd` 只影响本次调用。
+  断开或切换连接后旧计划失效。改了 interface.json 或它 import 的文件，下次 `run` 自动用新内容；控制器声明要重新
+  `connect --project` 才换新。转发命令默认沿用会话启动目录，显式 `--cwd` 只影响本次调用。
 - **保护点击**时，先在当前连接中用 `frame get` 查看画面，再用
   `maafw-live click 100 200 --expect-seq 42 --session m9a` 核对所见帧。
   点击前会重新截图，要求与第 42 帧的原图尺寸和 RGB 像素一致。原图被淘汰、截图失败或不匹配都拒绝点击。

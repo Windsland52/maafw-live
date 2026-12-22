@@ -50,6 +50,8 @@ maafw-live 的重要更改记录。格式参考 [Keep a Changelog](https://keepa
 
 ### 修复
 
+- 命名会话里改了 interface.json 或它 import 的文件后，`run` 自动用新内容，不重连、不重跑 pretask；主文件读不了时报错，import
+  文件解析失败时告警。控制器声明变了会提示，重新连接前仍按连接时的声明装配任务。
 - `click --expect-seq` 比较同一连接的历史原图和动作前新截图。截图失败、原图缺失或画面变化时拒绝点击。
   交互式 `click` 与 CLI 共用参数校验。控制器执行失败时返回 `INPUT_FAILED` 和失败步骤。
 - 关键帧按捕获时的连接归档。重复升格时校验磁盘文件的 SHA-256。不同 daemon 的动作截图使用独立文件名。

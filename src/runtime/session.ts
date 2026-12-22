@@ -6,8 +6,9 @@
  * REPL 里可用。传入 --project（推荐，走 interface.json 规划）或 --kind/--target（手动）
  * 即可；两者都不给时交给命令自己处理。
  */
+import { resolve } from 'node:path'
 import type { DaemonClient } from '../client/daemon.js'
-import { loadInterface, resolveResourcePaths } from '../interface/index.js'
+import { interfaceChanged, loadInterface, resolveResourcePaths } from '../interface/index.js'
 import { planProject, connect, disconnect, type ProjectPlan } from './actions.js'
 import { runPretasks } from './pretask.js'
 
@@ -50,15 +51,64 @@ export interface SessionState {
 }
 
 /** REPL 和转发的 argv 共用一份连接状态。daemon 重启后原计划不能跟到新连接。 */
-const sessions = new WeakMap<DaemonClient, { state: SessionState; generation: number }>()
+interface SavedSession {
+  state: SessionState
+  generation: number
+  /** 建立这条连接的参数：重新解析资源要用 */
+  options: SessionOptions
+}
+const sessions = new WeakMap<DaemonClient, SavedSession>()
+
+/** 随接口文件变的说明：资源选了哪份、哪些声明有问题（加载成功也可能有字段缺失、task/option 被跳过）。 */
+const projectNotes = (p: Pick<ProjectPlan, 'loaded' | 'resource'>): string[] =>
+  [...(p.resource?.notes ?? []), ...p.loaded.problems.map((x) => 'interface 告警：' + x.message)]
 
 export function currentSession(client: DaemonClient): SessionState | undefined {
   const saved = sessions.get(client)
   if (!saved) return undefined
   const stats = client.stats()
-  if (stats.alive && stats.restarts === saved.generation) return saved.state
+  if (stats.alive && stats.restarts === saved.generation) {
+    refreshPlan(saved)
+    return saved.state
+  }
   sessions.delete(client)
   return undefined
+}
+
+/**
+ * 接口文件改过就重新解析。资源每次 run 都重新加载，计划却留在会话里：不刷新的话，改 pipeline 立刻
+ * 生效、改任务和选项没反应，会被误判成改法不对。
+ */
+function refreshPlan(saved: SavedSession): void {
+  const old = saved.state.plan
+  const { project, resource: resourceName, cwd } = saved.options
+  if (!old || !project || !interfaceChanged(project, old.loaded)) return
+  const loaded = loadInterface(project)
+  /* 顶层就没读进来（正写到一半、语法错）：宁可让 run 报错，也不拿旧内容跑出一个假结果 */
+  const broken = loaded.version === null && !loaded.controllers.length
+
+  /* 设备还连在旧声明上：热键映射、附加资源、agent 环境都得跟它一致，新声明等重连再用 */
+  const isLive = (c: { name: string }): boolean => c.name === old.controllerName
+  const live = old.loaded.controllers.filter(isLive)
+  const redeclared = !broken && JSON.stringify(loaded.controllers.filter(isLive)) !== JSON.stringify(live)
+  const { dir } = old.loaded
+  /* 主文件换了目录时，旧声明里的相对路径仍按原来的目录算 */
+  const kept = !dir || dir === loaded.dir ? live
+    : live.map((c) => ({ ...c, attachResourcePath: c.attachResourcePath?.map((p) => resolve(dir, p)) }))
+  loaded.controllers = [...kept, ...loaded.controllers.filter((c) => !isLive(c))]
+
+  const resource = resolveResourcePaths(loaded, old.controllerName ?? undefined, resourceName, cwd)
+  /* import 文件坏了只算告警：不说出来，任务和选项会整段消失而 run 照跑 */
+  resource.notes = projectNotes({ loaded, resource })
+  if (redeclared) {
+    resource.notes.push('接口文件里控制器 ' + String(old.controllerName) + ' 的声明已改，当前连接仍用旧声明：重新 connect --project 才生效')
+  }
+  const stale = projectNotes(old)
+  saved.state = {
+    ...saved.state,
+    plan: { ...old, loaded, resource, error: broken ? '接口文件改动后无法使用：' + (loaded.problems[0]?.message ?? '内容为空') : undefined },
+    notes: [...(saved.state.notes ?? []).filter((n) => !stale.includes(n)), ...resource.notes],
+  }
 }
 
 export function disconnectSession(client: DaemonClient) {
@@ -66,7 +116,7 @@ export function disconnectSession(client: DaemonClient) {
   return disconnect(client)
 }
 
-async function reconnect(client: DaemonClient, args: Record<string, unknown>, plan?: ProjectPlan, notes?: string[]): Promise<SessionState> {
+async function reconnect(client: DaemonClient, options: SessionOptions, args: Record<string, unknown>, plan?: ProjectPlan, notes?: string[]): Promise<SessionState> {
   // 在真正重建控制器时失效。规划失败并未触碰原控制器。
   sessions.delete(client)
   const conn = await connect(client, args)
@@ -76,7 +126,7 @@ async function reconnect(client: DaemonClient, args: Record<string, unknown>, pl
     ...(plan ? { plan, notes } : {}),
     ...(conn.streamStopped === true ? { streamStopped: true } : {}),
   }
-  sessions.set(client, { state, generation: client.stats().restarts })
+  sessions.set(client, { state, options, generation: client.stats().restarts })
   return state
 }
 
@@ -125,20 +175,17 @@ export async function ensureSession(client: DaemonClient, o: SessionOptions): Pr
         planned.plan.code || 'PLAN_FAILED',
       )
     }
-    /* interface.json 的加载告警：加载成功不代表没问题（缺字段、被跳过的 task/option 都在
-     * problems[]）。此前整个文件加载失败才读第一条，加载成功的告警在 human 与 --json 都看不到。 */
-    const loadWarns = planned.loaded.problems.map((p) => 'interface 告警：' + p.message)
     if (planned.resource?.error) {
       throw new SessionError(planned.resource.error, 'RESOURCE_NOT_FOUND')
     }
     /* pretask 的位置是契约的一部分：PI 要求它在**连接 Controller 之前**跑完，非零退出即中止启动。
      * 放到 connect 之后就不再是同一件事（控制器已经建出来了）。 */
-    return reconnect(client, { ...planned.plan.connect }, planned,
-      [...(planned.plan.notes ?? []), ...(planned.resource?.notes ?? []), ...loadWarns, ...preNotes])
+    return reconnect(client, o, { ...planned.plan.connect }, planned,
+      [...(planned.plan.notes ?? []), ...projectNotes(planned), ...preNotes])
   }
 
   const target = o.target ?? (o.kind === 'adb' ? o.address : undefined)
-  return reconnect(client, {
+  return reconnect(client, o, {
     kind: o.kind,
     ...(target ? { target } : {}),
     ...(o.shortSide ? { shortSide: o.shortSide } : {}),

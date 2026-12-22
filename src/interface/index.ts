@@ -7,6 +7,7 @@
  */
 export { parseJsonc } from './jsonc.js'
 export {
+  interfaceChanged,
   loadInterface,
   findInterfaceFile,
   type DisplayDecl,
