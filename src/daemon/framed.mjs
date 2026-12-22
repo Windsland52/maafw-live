@@ -1365,6 +1365,22 @@ async function killTree(child) {
   }
 }
 
+function openAgentLog(ident) {
+  if (!S.runDir) return { logPath: null, logStream: null }
+  try {
+    const dir = path.join(S.runDir, 'runs')
+    fs.mkdirSync(dir, { recursive: true })
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const safeIdent = String(ident || 'agent').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)
+    const logPath = path.join(dir, `agent-${stamp}-${safeIdent}.log`)
+    const logStream = fs.createWriteStream(logPath, { flags: 'a', encoding: 'utf8' })
+    logStream.on('error', () => { /* 日志写入失败不影响 agent 桥接 */ })
+    return { logPath, logStream }
+  } catch (e) {
+    return { logPath: null, logStream: null }
+  }
+}
+
 async function cleanupAgents() {
   const bind = S.agentBind
   S.agentBind = null
@@ -1376,6 +1392,7 @@ async function cleanupAgents() {
     await killTree(c.child)
     try { c.client.disconnect() } catch (e) { /* ignore */ }
     try { c.client.destroy() } catch (e) { /* ignore */ }
+    try { c.logStream?.end() } catch (e) { /* ignore */ }
   }
 }
 
@@ -1396,7 +1413,7 @@ async function setupAgents(res, decls, cwd, piEnv, sinks, maaMod, spawnFn) {
     const alive = S.agentBind.clients.every((c) => {
       try { return c.client.connected && c.client.alive } catch (e) { return false }
     })
-    if (alive) return { ok: true, reused: true, clients: S.agentBind, sinks: S.agentBind.sinks }
+    if (alive) return { ok: true, reused: true, clients: S.agentBind, sinks: S.agentBind.sinks, logs: S.agentBind.logs }
   }
   await cleanupAgents()
   const m = maaMod ?? loadMaa()
@@ -1434,14 +1451,21 @@ async function setupAgents(res, decls, cwd, piEnv, sinks, maaMod, spawnFn) {
       try { client.destroy() } catch (e2) { /* ignore */ }
       return { ok: false, error: 'agent 子进程启动失败：' + d.exec + '（' + String(e && e.message || e) + '）' }
     }
+    const { logPath, logStream } = openAgentLog(ident)
     let out = ''
-    const feed = (b) => { out = (out + String(b)).slice(-4000) }
+    const feed = (b) => {
+      out = (out + String(b)).slice(-4000)
+      if (logStream) {
+        try { logStream.write(b) } catch (e) { /* ignore */ }
+      }
+    }
     child.stdout?.on('data', feed)
     child.stderr?.on('data', feed)
     try { client.timeout = 60000 } catch (e) { /* 绑定不支持时用默认 */ }
     try { client.bind_resource(res) } catch (e) {
       try { child.kill() } catch (e2) { /* ignore */ }
       try { client.destroy() } catch (e2) { /* ignore */ }
+      try { logStream?.end() } catch (e2) { /* ignore */ }
       return { ok: false, error: 'agent 绑定资源失败：' + String(e && e.message || e) }
     }
     const sinksRegistered = []
@@ -1476,21 +1500,23 @@ async function setupAgents(res, decls, cwd, piEnv, sinks, maaMod, spawnFn) {
       try { client.disconnect() } catch (e) { /* ignore */ }
       try { client.destroy() } catch (e) { /* ignore */ }
       try { child.kill() } catch (e) { /* ignore */ }
-      return { ok: false, error: 'agent ' + why + '：' + [d.exec, ...d.args].join(' ') + '；输出尾部：' + out.slice(-300) }
+      try { logStream?.end() } catch (e) { /* ignore */ }
+      return { ok: false, error: 'agent ' + why + '：' + [d.exec, ...d.args].join(' ') + '；输出尾部：' + out.slice(-300) + (logPath ? '（完整日志：' + logPath + '）' : '') }
     }
-    clients.push({ client, child, ident, name: [d.exec, ...d.args].join(' '), out })
+    clients.push({ client, child, ident, name: [d.exec, ...d.args].join(' '), out, logPath, logStream })
   }
   /* 汇总所有 client 的 sink 结果：registered 取并集，errors 逐条带上是哪个 agent */
   const sinkReport = {
     registered: [...new Set(clients.flatMap((c) => c.client.__sinks?.registered ?? []))],
     errors: clients.flatMap((c) => (c.client.__sinks?.errors ?? []).map((e) => c.name + '：' + e)),
   }
-  S.agentBind = { res, key, clients, sinks: sinkReport }
+  const logs = clients.map((c) => c.logPath).filter(Boolean)
+  S.agentBind = { res, key, clients, sinks: sinkReport, logs }
   let actions = null
   let recos = null
   try { actions = clients[0].client.custom_action_list } catch (e) { /* ignore */ }
   try { recos = clients[0].client.custom_recognition_list } catch (e) { /* ignore */ }
-  return { ok: true, clients: S.agentBind, actions, recos, sinks: sinkReport }
+  return { ok: true, clients: S.agentBind, actions, recos, sinks: sinkReport, logs }
 }
 
 const sab = new Int32Array(new SharedArrayBuffer(4))
@@ -1609,7 +1635,8 @@ async function cmdRun(args) {
       { resource: res, controller: S.ctrl, tasker })
     agentInfo = ag.ok
       ? { ok: true, reused: !!ag.reused, actions: ag.actions ?? null, recognitions: ag.recos ?? null,
-          ...(ag.sinks ? { sinks: ag.sinks } : {}) }
+          ...(ag.sinks ? { sinks: ag.sinks } : {}),
+          ...(Array.isArray(ag.logs) && ag.logs.length ? { logs: ag.logs } : {}) }
       : { ok: false, error: ag.error }
   }
   if (runStopped()) {
