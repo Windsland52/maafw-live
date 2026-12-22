@@ -28,6 +28,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { performInput } from './input.mjs'
+import { loadBundles, resourceFailure } from './resource.mjs'
 
 const require = createRequire(import.meta.url)
 /* 子进程模式（host 经 spawn 启动带 --child）：stdin/stdout 走 JSON 行协议；
@@ -260,8 +261,9 @@ const S = {
    * 之后才到达的 cmdRun 按它拒绝提交，不靠杀掉设备连接。 */
   hostRunStopId: 0,
   /* agent 桥接（PI agent 子进程 ↔ maa.Client）：绑定在某个 Resource 实例上，
-   * 同资源 + 同声明集合复用，换资源 / disconnect / shutdown 时清理。 */
+   * 下一次 run / disconnect / shutdown / 握手期间 stop 时清理。 */
   agentBind: null,
+  agentCleanup: null,
   /* L0 原图有界缓存（关键帧留存契约 §1-2）：滚动区=最近 K 张原图（"刚看到就能留"）；
    * 锚区=change/stable 事件锚点、动作边界、run 起止（各自 FIFO，容量有界可配）。
    * 张数之外还有字节预算：跨两区唯一 seq 去重计字节，超限先淘汰滚动区（锚区是策展证据，
@@ -274,7 +276,7 @@ const S = {
     evicted: 0,
   },
 }
-const STATUS = { pending: 1000, running: 2000, succeeded: 3000, failed: 4000 }
+const STATUS = { invalid: 0, pending: 1000, running: 2000, succeeded: 3000, failed: 4000, cancelled: 6000 }
 
 function reply(id, ok, data, done) {
   send({ kind: 'reply', id, ok, ...(ok ? { data } : { error: data }) }, done)
@@ -646,6 +648,7 @@ async function cmdConnect(args) {
 }
 
 async function cmdDisconnect() {
+  await cmdRunStop()
   if (S.stream) await cmdStreamStop()
   await cleanupAgents()
   if (S.tasker) { try { S.tasker.destroy() } catch (e) { /* ignore */ } S.tasker = null }
@@ -1298,9 +1301,10 @@ async function buildResource(dirs, hashCheck) {
    * attach 去重掉已在 pathDirs 里的项，保证加载序列与 paths 一一对应 */
   const attachDirs = hashCheck ? hashCheck.attachDirs.filter((d) => !pathDirs.includes(d)) : []
   try {
-    for (const d of pathDirs) await res.post_bundle(d).wait()
+    const total = pathDirs.length + attachDirs.length
+    await loadBundles(m, res, pathDirs, total)
     if (hashCheck) hashCheck.actual = res.hash || ''
-    for (const d of attachDirs) await res.post_bundle(d).wait()
+    await loadBundles(m, res, attachDirs, total, pathDirs.length)
   } catch (e) {
     /* 加载中途失败也要把句柄收掉：否则每次失败的 run 都在 native 侧留一份 */
     try { res.destroy() } catch (e2) { /* ignore */ }
@@ -1315,8 +1319,8 @@ async function buildResource(dirs, hashCheck) {
  * 每次新建保证了资源隔离（单包不再叠上一轮 bundle），但 native 句柄必须有释放点——否则长活
  * REPL 里每 run 一次就多留一份（OCR 模型尤其重）。
  *
- * **调用前提由调用方保证**，不在这里重试：(1) 没有任务在飞（`cmdRun` 开头有 `runActive` 守卫、
- * `reco --act` 自己拒绝运行中的任务）；(2) `tasker.resource` 已指向新对象。满足这两条才能立刻
+ * **调用前提由调用方保证**，不在这里重试：(1) 没有任务在飞（`run` 与 `reco --act` 都经
+ * `whenIdle` 进来）；(2) `tasker.resource` 已指向新对象。满足这两条才能立刻
  * 销毁上一份——早于 (2) 销毁会让 tasker 拿着死句柄，晚于 (1) 会踩到正在跑的任务。
  */
 function adoptRunResource(res) {
@@ -1365,18 +1369,37 @@ async function killTree(child) {
   }
 }
 
-async function cleanupAgents() {
+/* 握手期限；连上后放开。client.timeout 管的是**每一次**与 agent 的往返，自定义动作也算在内：
+ * 留着 60s，跑得更久的 custom action 就会被判失败。取值必须是十进制字符串。 */
+const AGENT_CONNECT_MS = 60000
+const AGENT_NO_LIMIT = '2147483647'
+
+/* 让卡在原生层的请求立刻返回。对端没了的时候不会自己醒：disconnect / destroy / process.exit
+ * 都会陪着它一起挂住（5.14.2 与 6.1 实测）。client 已销毁时赋值会抛。 */
+function interruptClient(c) {
+  try { c.client.timeout = '1' } catch (e) { /* 已销毁 */ }
+}
+
+/** 报错里点名是哪个 agent，并带上它自己最后打的话。 */
+const agentTail = (c) => '：' + c.name + (c.out ? '；输出尾部：' + c.out.slice(-300) : '')
+
+/* 正在进行的清理也要等：握手被 stop 打断时，run 随后就销毁 Resource，不能早于 client 解绑。 */
+function cleanupAgents() {
   const bind = S.agentBind
   S.agentBind = null
-  if (!bind) return
-  for (const c of bind.clients) {
-    /* 先树杀、后 disconnect：顺序反过来 disconnect 会抢先让 uv.exe 退掉，子孙脱离
-     * 父链后 taskkill /T 够不到（实测留两个 python 孤儿）。 */
-    try { process.stderr.write('[cleanupAgents] kill ' + (c.child && c.child.pid) + ' ident=' + c.ident + '\n') } catch (e) { /* ignore */ }
-    await killTree(c.child)
-    try { c.client.disconnect() } catch (e) { /* ignore */ }
-    try { c.client.destroy() } catch (e) { /* ignore */ }
-  }
+  if (bind) S.agentCleanup = Promise.all(bind.clients.map(closeAgent))
+  return S.agentCleanup
+}
+
+async function closeAgent(c) {
+  /* 先树杀、后 disconnect：顺序反过来 disconnect 会抢先让 uv.exe 退掉，子孙脱离
+   * 父链后 taskkill /T 够不到（实测留两个 python 孤儿）。 */
+  try { process.stderr.write('[cleanupAgents] kill ' + (c.child && c.child.pid) + ' ident=' + c.ident + '\n') } catch (e) { /* ignore */ }
+  await killTree(c.child)
+  interruptClient(c)
+  await c.connecting
+  try { c.client.disconnect() } catch (e) { /* ignore */ }
+  try { c.client.destroy() } catch (e) { /* ignore */ }
 }
 
 /**
@@ -1391,17 +1414,15 @@ async function releaseUnadoptedRunResource(res) {
 }
 
 async function setupAgents(res, decls, cwd, piEnv, sinks, maaMod, spawnFn) {
-  const key = JSON.stringify(decls)
-  if (S.agentBind && S.agentBind.res === res && S.agentBind.key === key) {
-    const alive = S.agentBind.clients.every((c) => {
-      try { return c.client.connected && c.client.alive } catch (e) { return false }
-    })
-    if (alive) return { ok: true, reused: true, clients: S.agentBind, sinks: S.agentBind.sinks }
-  }
-  await cleanupAgents()
   const m = maaMod ?? loadMaa()
   const doSpawn = spawnFn ?? spawn
-  const clients = []
+  /* 起一个登记一个：握手期间 shutdown / 宿主退出，或后面某个 agent 失败，都要能收掉已经起来的 */
+  const bind = { clients: [], ready: false }
+  S.agentBind = bind
+  const fail = async (code, error) => {
+    await cleanupAgents()
+    return { ok: false, code, error }
+  }
   /* sink 注册是桥接的另一半：只 bind_resource 时 agent 侧 context.tasker.controller /
    * context.tasker 发出的 reverse request 会带空 controller_id / 找不到 tasker，
    * 框架日志报 controller not found 后 custom action 挂起（实测：patrol 的 post_click
@@ -1415,13 +1436,14 @@ async function setupAgents(res, decls, cwd, piEnv, sinks, maaMod, spawnFn) {
     /* interface 声明固定 identifier 时原样交给 Client（schema：socket 同名，断线可重连）。
      * 代价：残留旧 socket 时 connect 会等满超时才败——项目声明了就是它要的语义，照做。 */
     const client = new m.Client(typeof d.identifier === 'string' && d.identifier ? d.identifier : undefined)
-    const ident = client.identifier
-    let child = null
+    const cmdline = [d.exec, ...d.args].join(' ')
+    const c = { client, child: null, ident: client.identifier, name: cmdline, out: '', connecting: null, gone: null }
+    bind.clients.push(c)
     try {
       const env = piEnv && typeof piEnv === 'object' ? Object.fromEntries(
         Object.entries(piEnv).filter(([, v]) => typeof v === 'string' && v !== ''),
       ) : {}
-      child = doSpawn(d.exec, [...d.args, ident], {
+      c.child = doSpawn(d.exec, [...d.args, c.ident], {
         cwd,
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
@@ -1431,18 +1453,20 @@ async function setupAgents(res, decls, cwd, piEnv, sinks, maaMod, spawnFn) {
         ...(Object.keys(env).length ? { env: { ...process.env, ...env } } : {}),
       })
     } catch (e) {
-      try { client.destroy() } catch (e2) { /* ignore */ }
-      return { ok: false, error: 'agent 子进程启动失败：' + d.exec + '（' + String(e && e.message || e) + '）' }
+      return await fail('AGENT_CONNECT', 'agent 子进程启动失败：' + d.exec + '（' + String(e && e.message || e) + '）')
     }
-    let out = ''
-    const feed = (b) => { out = (out + String(b)).slice(-4000) }
-    child.stdout?.on('data', feed)
-    child.stderr?.on('data', feed)
-    try { client.timeout = 60000 } catch (e) { /* 绑定不支持时用默认 */ }
+    const feed = (b) => { c.out = (c.out + String(b)).slice(-4000) }
+    c.child.stdout?.on('data', feed)
+    c.child.stderr?.on('data', feed)
+    /* 找不到可执行文件不会同步抛，而是异步发 error；没人听就是未捕获异常，整个 daemon 跟着退 */
+    const gone = new Promise((r) => {
+      c.child.on('error', (e) => r('子进程启动失败：' + d.exec + '（' + String(e && e.message || e) + '）'))
+      c.child.on('exit', (code) => r('子进程提前退出（code=' + code + '）'))
+    })
+    gone.then((why) => { c.gone = why; interruptClient(c) })
+    client.timeout = String(AGENT_CONNECT_MS)
     try { client.bind_resource(res) } catch (e) {
-      try { child.kill() } catch (e2) { /* ignore */ }
-      try { client.destroy() } catch (e2) { /* ignore */ }
-      return { ok: false, error: 'agent 绑定资源失败：' + String(e && e.message || e) }
+      return await fail('AGENT_CONNECT', 'agent 绑定资源失败：' + String(e && e.message || e))
     }
     const sinksRegistered = []
     const sinkErrs = []
@@ -1455,42 +1479,48 @@ async function setupAgents(res, decls, cwd, piEnv, sinks, maaMod, spawnFn) {
     client.__sinks = { registered: sinksRegistered, ...(sinkErrs.length ? { errors: sinkErrs } : {}) }
     /* sink 注册失败不阻断：custom action 不碰 context.controller/tasker 的项目照跑，
      * 但回执必须点名哪一项没注上——半残不报就是"controller not found"那种排障半天。 */
-    const exited = new Promise((r) => child.on('exit', () => r('exit')))
-    let timer = null
-    const ok = await Promise.race([
-      client.connect().then(() => 'ok', () => 'err'),
-      exited,
-      new Promise((r) => { timer = setTimeout(() => r('timeout'), 60000) }),
-    ])
-    /* connect 或子进程退出先赢时把超时就地收掉：不然这个 setTimeout 挂着 60s
-     * 才让进程退（headless 调用方——比如单测——会被它拖住）。 */
-    if (timer) clearTimeout(timer)
-    /* connect() resolve 不代表可用：协议版本错配（maa-node 与 agent 侧 maa 版本不一致）时
-     * 通道建立但握手被拒——必须复核 connected && alive（maa-support 同款检查）。 */
-    let usable = ok === 'ok'
-    if (usable) {
-      try { usable = client.connected === true && client.alive === true } catch (e) { usable = false }
+    const t0 = performance.now()
+    c.connecting = client.connect().then(() => null, (e) => '连接失败：' + String(e && e.message || e))
+    const why = await Promise.race([c.connecting, gone])
+    /* stop / disconnect 已经把绑定摘走：不再启动后面的 agent */
+    if (S.agentBind !== bind) return await fail('AGENT_CONNECT', 'agent 握手已取消')
+    /* connect() resolve 不代表可用：版本不一致时通道建立但握手被拒，超时也照样 resolve——
+     * 必须复核 connected && alive（maa-support 同款检查）。 */
+    let usable = false
+    if (why === null) {
+      try { usable = client.connected === true && client.alive === true } catch (e) { /* 当不可用 */ }
     }
     if (!usable) {
-      const why = ok === 'exit' ? '子进程提前退出' : (ok === 'timeout' ? '连接超时（60s）' : '连接失败/握手被拒（版本错配？maa-node 与 agent 侧 maa 库需同版本）')
-      try { client.disconnect() } catch (e) { /* ignore */ }
-      try { client.destroy() } catch (e) { /* ignore */ }
-      try { child.kill() } catch (e) { /* ignore */ }
-      return { ok: false, error: 'agent ' + why + '：' + [d.exec, ...d.args].join(' ') + '；输出尾部：' + out.slice(-300) }
+      /* agent 侧的日志晚一拍到，里面有它自己的版本号 */
+      await sleep(200)
+      const refused = /Protocol version mismatch.*?server: \["?([^"\]=]+)/s.exec(c.out)
+      let mine = '未知'
+      try { mine = String(m.Global.version) } catch (e) { /* 绑定没给版本 */ }
+      if (refused) {
+        return await fail('AGENT_VERSION_MISMATCH', 'agent 握手被拒，MaaFramework 协议版本不一致：本工具 ' + mine + '，agent ' + refused[1] +
+          '。让两边一致：升级其中一侧（' + cmdline + '）')
+      }
+      /* 先连上的那个中途退出，也会让后面的握手失败：点名真正退出的 */
+      const dead = bind.clients.find((x) => x.gone)
+      const reason = dead?.gone ?? why ?? (performance.now() - t0 >= AGENT_CONNECT_MS
+        ? '连接超时（' + AGENT_CONNECT_MS / 1000 + 's）'
+        : '握手失败，原因见原生日志（常见：与本工具的 MaaFramework ' + mine + ' 版本不一致，或多个 agent 注册了同名 custom）')
+      return await fail('AGENT_CONNECT', 'agent ' + reason + agentTail(dead ?? c))
     }
-    clients.push({ client, child, ident, name: [d.exec, ...d.args].join(' '), out })
+    client.timeout = AGENT_NO_LIMIT
   }
+  const clients = bind.clients
   /* 汇总所有 client 的 sink 结果：registered 取并集，errors 逐条带上是哪个 agent */
   const sinkReport = {
     registered: [...new Set(clients.flatMap((c) => c.client.__sinks?.registered ?? []))],
     errors: clients.flatMap((c) => (c.client.__sinks?.errors ?? []).map((e) => c.name + '：' + e)),
   }
-  S.agentBind = { res, key, clients, sinks: sinkReport }
+  bind.ready = true
   let actions = null
   let recos = null
   try { actions = clients[0].client.custom_action_list } catch (e) { /* ignore */ }
   try { recos = clients[0].client.custom_recognition_list } catch (e) { /* ignore */ }
-  return { ok: true, clients: S.agentBind, actions, recos, sinks: sinkReport }
+  return { ok: true, actions, recos, sinks: sinkReport }
 }
 
 const sab = new Int32Array(new SharedArrayBuffer(4))
@@ -1537,9 +1567,29 @@ function pickActionBox(m) {
   return Object.keys(o).length ? o : null
 }
 
+/** 会动设备、换控制器或换资源的命令共用的门：run 还没返回，或已按停止返回、但那条自定义动作
+ * 还没跑完时一律拒绝，否则两边抢设备。停止、断开与只读观察不经过这里。 */
+function whenIdle(fn) {
+  return (args) => {
+    if (S.runActive) return { ok: false, code: 'RUN_BUSY', error: '已有任务在运行：先 maa_run_stop；stop 后槽仍不放则重启会话' }
+    if (S.tasker?.running === true) {
+      return { ok: false, code: 'RUN_BUSY', error: '上一个任务已要求停止，但它的动作还没执行完，仍可能在操作设备：稍等再试，一直不结束则重启会话' }
+    }
+    return fn(args)
+  }
+}
+/* 停止后等正在执行的动作收尾的上限（要留在客户端 15s 的收尾余量之内） */
+const STOP_SETTLE_MS = 10000
+const SHOT_WAIT_MS = 1000
+
+/** 动作还卡着时的截图，只等一会儿：控制器的通知也要送给 agent，新截图会排在动作后面不返回。 */
+async function shotWhileStuck(source) {
+  const shot = await Promise.race([captureNow(source), sleep(SHOT_WAIT_MS)])
+  return shot ?? { ok: false, error: '任务的动作还没结束，截图没有返回' }
+}
+
 async function cmdRun(args) {
   if (!S.ctrl) return { ok: false, error: '未连接设备（先 maa_connect）' }
-  if (S.runActive) return { ok: false, error: '已有任务在运行：先 maa_run_stop；stop 后槽仍不放则重启会话' }
   const resDirs = Array.isArray(args.resourceDirs) && args.resourceDirs.length
     ? args.resourceDirs.map(String)
     : (args.resourceDir ? [String(args.resourceDir)] : [])
@@ -1576,13 +1626,16 @@ async function cmdRun(args) {
   })
   try {
   if (runStopped()) return stoppedRecord()
-  /* 上一轮的 agent 子进程与 Resource 在这里收掉：走到这行必然没有任务在飞（runActive 守卫），
+  /* 上一轮的 agent 子进程与 Resource 在这里收掉：走到这行必然没有任务在飞（whenIdle），
    * 这一轮也不存在可复用的资源对象。放在参数校验之后——调用参数错了不该把上一份资源也丢掉。 */
   /* 上一轮 agent 子进程先断掉：这一轮会新建 Resource，绑定不可能复用。 */
   await cleanupAgents()
   if (runStopped()) return stoppedRecord()
   const hashCheck = args.resourceHashCheck && typeof args.resourceHashCheck === 'object' ? args.resourceHashCheck : null
-  const res = await buildResource(resDirs, hashCheck)
+  let res = null
+  try { res = await buildResource(resDirs, hashCheck) } catch (e) {
+    return runStopped() ? stoppedRecord() : resourceFailure(e)
+  }
   if (runStopped()) {
     await releaseUnadoptedRunResource(res)
     return stoppedRecord()
@@ -1602,15 +1655,26 @@ async function cmdRun(args) {
    * "controller not found"（见 setupAgents 注释）。 */
   const tasker = ensureTasker()
   /* agent 桥接：项目声明了 agent（PI interface 的 child_exec/child_args）就先连上——
-   * custom action 注册进本次运行的 Resource；失败不阻断（非 agent 节点照跑），结果如实报告 */
+   * custom action 注册进本次运行的 Resource。连不上就不提交任务：照跑会先点几下设备、走到第一个
+   * 自定义节点才失败，把界面留在半路。确实只跑普通节点时给 allowNoAgent。 */
   let agentInfo = null
+  const agentFailed = async (code, error) => {
+    agentInfo = { ok: false, code, error }
+    if (args.allowNoAgent === true || runStopped()) return null
+    await releaseUnadoptedRunResource(res)
+    /* 清理期间收到的停止也算数 */
+    if (runStopped()) return stoppedRecord()
+    return { ok: false, code, agent: agentInfo, error: error + '。任务未提交' }
+  }
   if (Array.isArray(args.agents) && args.agents.length) {
     const ag = await setupAgents(res, args.agents, String(args.agentCwd || process.cwd()), args.agentEnv,
       { resource: res, controller: S.ctrl, tasker })
-    agentInfo = ag.ok
-      ? { ok: true, reused: !!ag.reused, actions: ag.actions ?? null, recognitions: ag.recos ?? null,
-          ...(ag.sinks ? { sinks: ag.sinks } : {}) }
-      : { ok: false, error: ag.error }
+    if (ag.ok) {
+      agentInfo = { ok: true, reused: false, actions: ag.actions, recognitions: ag.recos, sinks: ag.sinks }
+    } else {
+      const failed = await agentFailed(ag.code, ag.error)
+      if (failed) return failed
+    }
   }
   if (runStopped()) {
     await releaseUnadoptedRunResource(res)
@@ -1631,6 +1695,12 @@ async function cmdRun(args) {
   if (runStopped()) {
     await releaseUnadoptedRunResource(res)
     return stoppedRecord(retention)
+  }
+  /* 连上之后、提交之前又退出的（等后面的 agent 握手或截图期间） */
+  const dead = S.agentBind?.clients.find((c) => c.gone)
+  if (dead) {
+    const failed = await agentFailed('AGENT_CONNECT', 'agent ' + dead.gone + agentTail(dead))
+    if (failed) return failed
   }
   const nodes = new Map()   // node_id → {name, start, end, msg, success, seq, reco?, action?, frameSeq?}
   const order = []
@@ -1733,36 +1803,49 @@ async function cmdRun(args) {
   const s1 = tasker.add_sink((_, m) => onMsg(m))
   const s2 = tasker.add_context_sink((_, m) => onMsg(m))
   let status = null
-  /* stopped 要覆盖两条停止路径：超时保护自停（timeoutMs 分支）与 run_stop 他停。
-   * 后者靠 runStopId >= 本次 runId——cmdRunStop 先记 id 再 post_stop。 */
-  let stopped = false
-  let timeoutStopped = false
+  /* 首个停止原因：run_stop = 调用方停止；timeout = 任务时限到了自己 post_stop；
+   * cancelled = 任务内部（agent / 自定义动作）自己停的。 */
+  let stopReason = null
+  let stillRunning = false
   try {
     if (runStopped()) {
       await releaseUnadoptedRunResource(res)
       return stoppedRecord(retention)
     }
     const job = tasker.post_task(String(args.entry), args.override || {})
-    /* 超时保护：与 wait() 竞速。wait() 内部会泵事件循环（探针实测：节点回调在 wait 期间送达），
-     * 因此 setTimeout 分支可在此期间触发并执行 post_stop —— JumpBack 死循环无法挂死 worker。 */
-    let finished = false
-    if (timeoutMs > 0) {
-      await Promise.race([
-        job.wait().then(() => { finished = true }),
-        sleep(timeoutMs),
-      ])
-      if (!finished) {
-        try { tasker.post_stop() } catch (e) { /* ignore */ }
-        stopped = true
-        timeoutStopped = true
-        await Promise.race([job.wait().catch(() => null), sleep(1500)])
-      }
-    } else {
-      await job.wait()
+    if (Number(job.id) === 0) {
+      return { ok: false, code: 'TASK_REJECTED', error: '框架没有接受任务 ' + String(args.entry) + '：资源或控制器未就绪，原因见原生日志' }
     }
-    /* run_stop 走并发命令置的旗标：wait 正常解除但其实是"被要求停的" */
-    stopped = stopped || runStopped()
-    status = job.status
+    /* 等结果的同时看时限与停止请求。wait() 内部会泵事件循环（探针实测：节点回调在 wait 期间送达），
+     * 所以 JumpBack 死循环挂不死 worker。停止请求也要看：6.x 的 wait() 要到正在跑的动作真正结束才返回。 */
+    let finished = false
+    let failure = null
+    let wake = null
+    /* status 取 wait() 返回那一刻的：5.x 停止后先置 0，等旧动作收尾又会变回 3000，看着像正常跑完 */
+    job.wait().then(() => { status = job.status }, (e) => { failure = e }).finally(() => { finished = true; wake?.() })
+    const deadline = timeoutMs > 0 ? performance.now() + timeoutMs : Infinity
+    /* post_stop 不打断正在执行的自定义动作，5.x 的 wait() 却会先返回。等它真停下再放任务槽，
+     * 否则下一条命令会和旧动作抢设备，下一条 run 会被框架拒收。 */
+    let settleBy = Infinity
+    while (!(finished && tasker.running !== true) && performance.now() < settleBy) {
+      if (!finished && !stopReason) {
+        if (runStopped()) stopReason = 'run_stop'
+        else if (tasker.stopping === true) stopReason = 'cancelled'
+        else if (performance.now() >= deadline) {
+          stopReason = 'timeout'
+          try { tasker.post_stop() } catch (e) { /* ignore */ }
+        }
+      }
+      if (settleBy === Infinity && (finished || stopReason)) settleBy = performance.now() + STOP_SETTLE_MS
+      await new Promise((r) => { wake = r; setTimeout(r, 50) })
+    }
+    if (failure) throw failure
+    stillRunning = tasker.running === true
+    status ??= job.status
+    /* 停止请求来晚了、任务已经跑完的不算停止。wait() 可能先于上面的轮询返回：6.x 报 6000，5.x 清成 0 */
+    if (status === STATUS.succeeded) stopReason = null
+    else if (runStopped()) stopReason ??= 'run_stop'
+    else if (status === STATUS.cancelled || status === STATUS.invalid) stopReason ??= 'cancelled'
   } catch (e) {
     status = -1
     order.push({ id: '-', name: 'exception', start: t0, end: Date.now(), status: 'fail', msgs: [String(e && e.message || e)], seq: S.seq })
@@ -1771,15 +1854,14 @@ async function cmdRun(args) {
   }
   let dump = null
   try { dump = S.ctrl.get_node_data_parsed('node') } catch (e) { /* ignore */ }
-  retention.end = await captureNow('run-end')
+  retention.end = stillRunning ? await shotWhileStuck('run-end') : await captureNow('run-end')
   const rec = {
     ok: status === STATUS.succeeded,
     entry: String(args.entry),
     status,
-    stopped,
-    /* 停止原因：timeout = 任务时限到了自己 post_stop；run_stop = 调用方停止。
-     * 调用方停止优先——准备期手动停的 durationMs 也会超过 timeoutMs，不能据此猜超时。 */
-    stopReason: stopped ? (runStopped() ? 'run_stop' : (timeoutStopped ? 'timeout' : 'run_stop')) : null,
+    stopped: stopReason !== null,
+    stopReason,
+    ...(stillRunning ? { stillRunning } : {}),
     /* 本次实际生效的超时预算：回执要能自证"是不是跑满窗口被截断"。 */
     timeoutMs,
     durationMs: Date.now() - t0,
@@ -1820,7 +1902,10 @@ async function cmdRunStop(args = {}) {
   const hid = Number(args.hostRunId)
   if (Number.isFinite(hid) && hid > 0) S.hostRunStopId = Math.max(S.hostRunStopId, hid)
   S.runStopId = S.runId
-  if (S.tasker) {
+  /* 还在握手：杀掉子进程，否则要等满握手期限 */
+  if (S.agentBind && !S.agentBind.ready) void cleanupAgents()
+  /* 空闲时不发：框架会短暂处于停止中，把紧接着的 run 拒掉 */
+  if (S.tasker && S.tasker.running !== false) {
     try { S.tasker.post_stop() } catch (e) { /* ignore */ }
   }
   return { ok: true }
@@ -1969,12 +2054,10 @@ function stripDetail(d) {
  * （也是 action-before 边界锚点），动作执行后的画面另抓 action-after——效果可复核。
  */
 async function recoActTest(args, node, dirs) {
-  /* 有任务在飞时不换资源：act 会改写 tasker.resource，等于把正在跑的任务的资源换掉。
-   * 这条路径本来也不该在 run 期间用（要真机动作就等任务结束）。 */
-  if (S.runActive) return { ok: false, error: '有任务正在运行：先 maa_run_stop 再跑 --act（改资源会打断在跑的任务）；stop 后槽仍不放则重启会话' }
   /* 资源链与识别路径同一份：节点里的模板/被引用子节点可能只在 overlay 段里。
    * 同样每次新建，不与会话里任何资源共享（act 会注册/注销 custom action，复用更不可取）。 */
-  const res = await buildResource(dirs)
+  let res = null
+  try { res = await buildResource(dirs) } catch (e) { return resourceFailure(e) }
   const tasker = ensureTasker()
   tasker.resource = res
   tasker.controller = S.ctrl
@@ -2177,6 +2260,7 @@ async function cmdRecoTest(args) {
     ...(r && Array.isArray(r.customPaths) && r.customPaths.length ? { customPaths: r.customPaths.map(String) } : {}),
     ...(nodeName ? { nodeName } : {}),
     ...(r && r.nodeDump ? { nodeDump: r.nodeDump } : {}),
+    ...(r && r.errors ? { errors: r.errors } : {}),
   }
 }
 
@@ -3587,7 +3671,7 @@ const handlers = {
   probe: cmdProbe,
   screencap_probe: cmdScreencapProbe,
   device_list: (a) => cmdDeviceList(a.kind),
-  connect: cmdConnect,
+  connect: whenIdle(cmdConnect),
   disconnect: cmdDisconnect,
   screencap: (a) => cmdScreencap(a.out),
   stream_start: cmdStreamStart,
@@ -3603,11 +3687,11 @@ const handlers = {
   color_probe: cmdColorProbe,
   l0_status: cmdL0Status,
   kf_promote: cmdKfPromote,
-  run: cmdRun,
+  run: whenIdle(cmdRun),
   run_stop: cmdRunStop,
-  input: cmdInput,
-  reco_test: cmdRecoTest,
-  shutdown: async () => { await cmdStreamStop(); await cleanupAgents(); await cmdDisconnect(); return { ok: true } },
+  input: whenIdle(cmdInput),
+  reco_test: (a) => (a.act ? whenIdle(cmdRecoTest) : cmdRecoTest)(a),
+  shutdown: () => cmdDisconnect(),
 }
 
 /* 子进程模式：stdin JSON 行协议（每行一条消息）。非 --child（headless 单测 import）不挂监听。 */
@@ -3617,6 +3701,7 @@ if (CHILD) {
     const bind = S.agentBind
     if (!bind) return
     for (const c of bind.clients) {
+      interruptClient(c)
       if (process.platform === 'win32') {
         if (!c.child?.pid || c.child.exitCode != null || c.child.signalCode != null) continue
         try { spawnSync('taskkill', ['/pid', String(c.child.pid), '/T', '/F'], { timeout: 8000, windowsHide: true }) } catch { /* ignore */ }
@@ -3641,6 +3726,7 @@ if (CHILD) {
     if (hostGone) return
     hostGone = true
     Promise.resolve()
+      .then(() => cmdRunStop())
       .then(() => cmdStreamStop())
       .then(() => cleanupAgents())
       .catch(() => { /* ignore */ })
@@ -3695,5 +3781,5 @@ export const __test = {
   l0EvictToBudget, cmdKfPromote, cmdTplCrop, kfUsageBytes, defaultOutFile, eventFrameAnchor, S,
   pickRecoBox, pickActionBox, anchorFromCacheDedup, checkExpect, blockHash, hashStr,
   setupAgents, cleanupAgents, releaseUnadoptedRunResource, buildLinuxConfig, recoChildBudget, recoChildBudgetFromArgs, recoSpawnTimeoutMs,
-  cmdRun, cmdRunStop, cmdInput, cmdScreencap,
+  cmdRun, cmdRunStop, cmdInput, cmdScreencap, handlers, pushFrame,
 }

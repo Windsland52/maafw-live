@@ -18,7 +18,7 @@ import { pruneDir } from '../runtime/prune.js'
 import { installRunSignalGuard } from '../runtime/signal-guard.js'
 import { parseTaskTimeoutMs } from '../runtime/budget.js'
 import { beginHostRun, cancelHostRun, currentHostRunId, endHostRun, hostRunCancelled } from '../runtime/host-run.js'
-import { runTaskVerdict } from '../runtime/run-verdict.js'
+import { runFailureHint, runTaskVerdict, STILL_RUNNING_WARNING } from '../runtime/run-verdict.js'
 
 /** 连接类选项：凡是要设备的命令都接受同一组，保证"怎么连"只有一套说法。 */
 export const CONNECT_OPTIONS = {
@@ -564,6 +564,7 @@ export const runCommand: Command = {
     '                <键>.<字段>=<值>（input 的输入字段）。优先级 CLI > preset > default_case；\n' +
     '                input/hotkey 的 pipeline_override 模板靠它替换 {字段名}（hotkey 按控制器 type 映射成键码）\n' +
     '       项目模式的 pretask 在连 Controller **之前**执行（非零退出即中止，--no-pretask 跳过）\n' +
+    '       项目 agent 连不上时不提交任务（此前 pretask 与设备连接已完成）；确定任务用不到 custom 节点时加 --allow-no-agent 照跑\n' +
     '       --timeout 0 = 不自动停止（停止权交调用方：事件流判断 + maafw-live stop / 客户端 run_stop）；>0 时超时自动 post_stop\n' +
     '       项目模式自动合成 pipeline_override（global→resource→controller→task，preset/default 取值），--override 最后覆盖\n' +
     '       --watch <日志条目> = 跑的同时实时 tail（可多次给）：文件 / glob（"logs/*.txt"）/ 目录（取每 tick 最新一个文件，日更轮转不丢）\n' +
@@ -577,6 +578,7 @@ export const runCommand: Command = {
     preset: { type: 'string' },
     /* 按次取值（可多次给）：<键>=<case 名>（select/switch/checkbox）、<键>.<字段>=<值>（input） */
     option: { type: 'string', multiple: true },
+    'allow-no-agent': { type: 'boolean' },
     /* 运行期日志跟随：跑的时候把项目 agent 写的日志实时打出来（可多次给）。
      * 条目语义见 watchLogs.entries：文件 / glob / 目录（每 tick 取最新 mtime）。 */
     watch: { type: 'string', multiple: true },
@@ -659,6 +661,7 @@ export const runCommand: Command = {
               entry,
               presetName,
               override,
+              allowNoAgent: ctx.values['allow-no-agent'] === true,
               ...(Object.keys(optionCases).length ? { optionCases } : {}),
               ...(Object.keys(optionFields).length ? { optionFields } : {}),
             })
@@ -736,7 +739,13 @@ export const runCommand: Command = {
             /* 调用级失败：任务根本没跑起来（未连接 / 资源缺失 / 已有任务在跑）→ FINDINGS */
             return {
               exitCode: EXIT.FINDINGS,
-              human: [...describeSession(s, ctx.flags.verbose), '调用失败：' + String(r.error ?? 'run 未返回记录')],
+              human: [...describeSession(s, ctx.flags.verbose),
+                ...(typeof r.code === 'string' ? [] : ['调用失败：' + String(r.error ?? 'run 未返回记录')]),
+                /* 5.x 绑定给不出出错的文件，框架拒收任务、拒绝握手也没有原因——都只在原生日志里 */
+                ...(['RESOURCE_LOAD', 'TASK_REJECTED', 'AGENT_CONNECT'].includes(String(r.code))
+                  ? ['', 'daemon 原生日志尾部：', ...client.logTail(20).map((l) => '  ' + l)] : [])],
+              ...(typeof r.code === 'string'
+                ? { error: fail(r.code, String(r.error), runFailureHint(r.code)).error } : {}),
               data: r,
               warnings: [...extraWarns, ...((r.warns as string[] | undefined) ?? [])],
             }
@@ -748,6 +757,7 @@ export const runCommand: Command = {
             status?: unknown
             stopped?: boolean
             stopReason?: string | null
+            stillRunning?: boolean
             timeoutMs?: number
             durationMs?: number
             nodes?: Array<{ name: string; status: string; ms: number }>
@@ -804,6 +814,7 @@ export const runCommand: Command = {
           if (rec.agent && rec.agent.ok === false) {
             extraWarns.push('agent 连接失败：' + String(rec.agent.error ?? '?'))
           }
+          if (rec.stillRunning) extraWarns.push(STILL_RUNNING_WARNING)
           if (watchStats && watchStats.files.length === 0) {
             extraWarns.push('--watch 没有命中任何文件（' + watchEntries.join(' , ') + '）：检查路径是否存在、日志是否在跑起来之后才创建')
           }

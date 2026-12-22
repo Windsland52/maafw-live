@@ -315,6 +315,8 @@ export interface ProjectRunInput {
   optionFields?: Record<string, Record<string, string>>
   /** 用户 --override：对象=追加一层 / 数组=逐层追加（最高优先级），框架逐层继承 */
   override?: Record<string, unknown> | Record<string, unknown>[]
+  /** agent 连不上也照跑 */
+  allowNoAgent?: boolean
 }
 
 /** 装配结果：要么可直接交给 `act.run`，要么是一份可行动的错误（不抛异常）。 */
@@ -424,7 +426,8 @@ export function prepareProjectRun(input: ProjectRunInput): ProjectRunPrep {
       entry: resolvedEntry,
       override,
       /* agent 桥接：daemon spawn 子进程（identifier 追加为末参）并 bind/connect 到本次 Resource */
-      agents: agents.map((a) => ({ exec: a.exec, args: a.args })),
+      agents: agents.map((a) => ({ exec: a.exec, args: a.args, ...(a.identifier ? { identifier: a.identifier } : {}) })),
+      ...(input.allowNoAgent ? { allowNoAgent: true } : {}),
       agentCwd: loaded.dir ?? undefined,
       agentEnv,
     },

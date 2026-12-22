@@ -55,6 +55,14 @@ maafw-live 的重要更改记录。格式参考 [Keep a Changelog](https://keepa
 - 关键帧按捕获时的连接归档。重复升格时校验磁盘文件的 SHA-256。不同 daemon 的动作截图使用独立文件名。
 - 命名会话中的 `run` 复用当前项目。转发命令支持调用方的 `--cwd`。任务异常时关闭日志跟随。
   `repl --cmd "connect adb <地址>"` 将指定地址传递给控制器。
+- **agent 连不上时不提交任务**：`run` 返回 `AGENT_CONNECT` / `AGENT_VERSION_MISMATCH`（写明两边版本），连上后到提交前退出的也算；
+  此前的 pretask 与设备连接照常。`--allow-no-agent` 保留照跑的旧行为（`timing`、REPL 同）。可执行文件不存在不再导致 daemon 退出；
+  多个 agent 有一个失败时已启动的一并收掉；interface 里固定的 `identifier` 会传给 daemon。握手限 60 秒（此前因类型写错从未生效），
+  `stop` 可以打断；连上后不限制自定义动作的时长。
+- **资源加载失败有原因**：`run` 返回 `RESOURCE_LOAD` 并指出第几段，绑定支持时还给出文件、节点与字段；`reco` 同。
+- **停止后等动作收尾**：最多 10 秒，超过则 `record.stillRunning`。任务真正结束前，新的 `run`、输入、`connect` 与 `reco --act`
+  返回 `RUN_BUSY`，不和旧动作抢设备。任务自己停的记 `stopReason:"cancelled"`，不误报成超时。
+- `timing` 与 `run` 共用同一份项目装配：任务不支持当前控制器时拒绝，装配告警进 `warnings`。
 - IPC 提前断开时立即报告结果未知。关闭会话先请求退出，强制回收前核对进程身份，失败时保留记录。
 
 ## [0.4.0] - 2026-11-14

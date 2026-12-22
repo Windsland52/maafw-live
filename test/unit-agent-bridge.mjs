@@ -30,7 +30,11 @@ function fakeMaa(calls) {
     destroy() {}
     get connected() { return true }
     get alive() { return true }
-    set timeout(ms) { this._calls.push(['timeout', ms]) }
+    /* 与真绑定同口径：只收十进制字符串，给数字直接抛 */
+    set timeout(ms) {
+      if (typeof ms !== 'string') throw new Error('expect string<uint64_t>, got ' + ms)
+      this._calls.push(['timeout', ms])
+    }
     get custom_action_list() { return ['ActA'] }
     get custom_recognition_list() { return ['RecoB'] }
   }
@@ -126,7 +130,7 @@ test('agent 桥接：某个 sink 注册抛错不阻断，但回执必须点名',
   assert.match(r.sinks.errors[0], /controller/)
 })
 
-test('agent 桥接：connect 后 connected/alive 为假按失败报（协议错配）', async () => {
+test('agent 桥接：connect 后 connected/alive 为假按失败报', async () => {
   await reset()
   const calls = []
   class DeadClient extends fakeMaa(calls).Client {
@@ -137,7 +141,82 @@ test('agent 桥接：connect 后 connected/alive 为假按失败报（协议错�
     { resource: { tag: 'res' }, controller: { tag: 'c' }, tasker: { tag: 't' } },
     { Client: DeadClient }, fakeSpawnFactory(calls))
   assert.equal(r.ok, false)
-  assert.match(r.error, /握手被拒|版本错配|连接失败/)
+  assert.match(r.error, /握手失败/)
+})
+
+test('agent 桥接：握手被拒报 AGENT_VERSION_MISMATCH，写明两边版本', async () => {
+  await reset()
+  class RefusedClient extends fakeMaa([]).Client {
+    get connected() { return false }
+  }
+  const spawnFn = (...a) => {
+    const child = fakeSpawnFactory([])(...a)
+    /* 真 agent（6.1）在握手被拒时打的那行 */
+    setTimeout(() => child.stderr.emit('data', 'Protocol version mismatch client: [req.version=v5.14.2] [req.protocol=8] ' +
+      'server: ["v6.1.0-rc.1"=v6.1.0-rc.1] [kProtocolVersion=9]'), 20)
+    return child
+  }
+  const r = await setupAgents({}, [{ exec: 'python', args: ['a.py'] }], 'cwd', null, {},
+    { Client: RefusedClient, Global: { version: 'v5.14.2' } }, spawnFn)
+  assert.equal(r.code, 'AGENT_VERSION_MISMATCH', JSON.stringify(r))
+  assert.match(r.error, /v5\.14\.2/)
+  assert.match(r.error, /v6\.1\.0-rc\.1/)
+})
+
+test('agent 桥接：握手有时限，连上后放开——时限也管自定义动作，留着会掐断长动作', async () => {
+  await reset()
+  const calls = []
+  await setupAgents({}, [{ exec: 'python', args: ['a.py'] }], 'cwd', null, {}, fakeMaa(calls), fakeSpawnFactory(calls))
+  const seq = calls.filter((c) => c[0] === 'timeout' || c[0] === 'connect')
+  assert.deepEqual(seq.map((c) => c[0]), ['timeout', 'connect', 'timeout'])
+  assert.equal(seq[0][1], '60000')
+  assert.ok(Number(seq[2][1]) > 24 * 3600 * 1000, '连上后不得再有分钟级上限：' + seq[2][1])
+})
+
+test('agent 桥接：后一个 agent 失败时，先起来的也要收掉', async () => {
+  await reset()
+  let n = 0
+  class SecondFails extends fakeMaa([]).Client {
+    connect() { return n++ === 0 ? Promise.resolve() : Promise.reject(new Error('refused')) }
+  }
+  const pids = []
+  const spawnFn = () => {
+    const child = lingeringSpawn([])()
+    pids.push(child.pid)
+    return child
+  }
+  const d = { exec: 'python', args: ['a.py'] }
+  const r = await setupAgents({}, [d, d], 'cwd', null, {}, { Client: SecondFails }, spawnFn)
+  assert.equal(r.code, 'AGENT_CONNECT', JSON.stringify(r))
+  assert.equal(S.agentBind, null)
+  assert.equal(pids.length, 2)
+  for (const pid of pids) await untilDead(pid)
+})
+
+test('agent 桥接：握手途中 cleanupAgents（shutdown / 宿主退出）能收掉子进程并让握手返回', async () => {
+  await reset()
+  let release = null
+  class Hanging extends fakeMaa([]).Client {
+    connect() { return new Promise((r) => { release = r }) }
+    /* 真绑定：握手挂着时把时限改小，原生调用才会返回 */
+    set timeout(ms) { if (ms === '1') { release?.(); throw new Error('Client set_timeout failed') } }
+    get connected() { return false }
+  }
+  const pids = []
+  const spawnFn = () => {
+    const child = lingeringSpawn([])()
+    pids.push(child.pid)
+    return child
+  }
+  const d = { exec: 'python', args: ['a.py'] }
+  const pending = setupAgents({}, [d, d], 'cwd', null, {}, { Client: Hanging }, spawnFn)
+  assert.ok(S.agentBind, '起了就要登记，不能等连上')
+  await cleanupAgents()
+  const r = await pending
+  assert.equal(r.code, 'AGENT_CONNECT', JSON.stringify(r))
+  assert.match(r.error, /已取消/)
+  assert.equal(pids.length, 1, '取消后不得再启动后面的 agent')
+  await untilDead(pids[0])
 })
 
 test('agent 桥接：interface 声明的固定 identifier 交给 Client 并追加为子进程末参', async () => {
