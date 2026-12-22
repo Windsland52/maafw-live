@@ -305,7 +305,7 @@ export function spawnDaemon(options: SpawnOptions = {}): DaemonClient {
         void probeAlive().then((alive) => {
           if (alive) {
             reject(new DaemonCallError('daemon 调用超时：' + cmd + '（' + timeoutMs +
-              'ms 无应答，daemon 仍可应答、进程保留——只是这条调用超了；在跑的任务未受影响，会话无需重连）',
+              'ms 无应答；daemon 仍可应答、进程保留，在跑的任务不受影响）',
               'CALL_TIMEOUT_ALIVE', cmd))
           } else {
             /* 卡死自愈：事件循环死了（maa-node 的 wait() 可能同步阻塞），硬杀，下次调用自动重生 */

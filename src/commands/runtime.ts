@@ -93,7 +93,7 @@ export function daemonFail(e: unknown, hint?: string): CommandResult {
     /* 稳定错误标识：调用方/JSON 消费方不靠 message 文本区分三种失败 */
     if (e.code === 'CALL_TIMEOUT_ALIVE') {
       return fail('DAEMON_CALL_TIMEOUT', e.message,
-        hint ?? '这条调用超了，但 daemon 仍活着（任务未受影响）：可继续 frame status / events 查询，或 maafw-live stop 停止任务',
+        hint ?? '截图和点击一直不返回，多半是设备断开或卡死：maafw-live device 看它还在不在，在就重新 connect。有任务在跑先用 frame status / events 看进展，或 maafw-live stop 停掉',
         EXIT.FAIL)
     }
     if (e.code === 'CALL_TIMEOUT_RESTARTED') {
@@ -314,8 +314,9 @@ export const screencapCommand: Command = {
       return await withDaemon(ctx, async (client) => {
         const s = await ensureSession(client, o)
         const r = await act.screencap(client, out)
+        if (r.ok === false) return { ...fail('SCREENCAP', String(r.error ?? '截图失败')), data: r }
         return {
-          exitCode: r.ok === false ? EXIT.FAIL : EXIT.OK,
+          exitCode: EXIT.OK,
           human: [...describeSession(s, ctx.flags.verbose), '截图：' + String(r.path ?? out) + (r.bytes ? ' (' + r.bytes + ' bytes)' : '')],
           data: r,
           written: r.path ? [String(r.path)] : [out],
@@ -369,9 +370,18 @@ export const eventsCommand: Command = {
          * 是一次性 CLI 拿到事件的唯一可靠方式。用 `wait` 的 change/stable 语义不合适
          * （它等到第一个满足就返回，而我们要的是"跑满这段窗口"），直接起流后按毫秒等。 */
         let watched: { fps?: number; ms: number } | null = null
+        let captureError: string | undefined
         if (watch !== undefined) {
-          await act.streamStart(client, fps !== undefined ? { fps } : {})
+          const before = await act.streamStatus(client)
+          const started = await act.streamStart(client, fps !== undefined ? { fps } : {})
+          if (started.ok === false) return fail('STREAM', '起流失败：' + String(started.error))
           await new Promise((r) => setTimeout(r, watch))
+          const after = await act.streamStatus(client)
+          if (Number(after.failStreak) > 0) {
+            captureError = '采集结束时帧流已连续 ' + String(after.failStreak) + ' 次截图失败：' + String(after.lastError)
+          } else if (Number(after.seq) <= Number(before.seq)) {
+            captureError = watch + 'ms 内没收到一张新画面：加长 --watch'
+          }
           watched = { ...(fps !== undefined ? { fps } : {}), ms: watch }
         }
         const r = await act.eventsList(client, { limit, ...(since !== undefined ? { since } : {}) })
@@ -380,7 +390,7 @@ export const eventsCommand: Command = {
           (r.matched !== r.total ? '（匹配 ' + r.matched + ' / 环内共 ' + r.total + '）' : '') +
           (r.truncated ? '，已按 --limit 截取' : '') +
           (watched ? '（本次起流 ' + watched.ms + 'ms' + (watched.fps ? ' @' + watched.fps + 'fps' : '') + ' 现场采集）' : '')]
-        if (!evs.length) {
+        if (!evs.length && !captureError) {
           human.push(watched
             ? '  （这 ' + watched.ms + 'ms 内画面没有变化：事件只在"动了"或"静下来"时产生，' +
               '静止画面不产生事件。要抓变化就加长 --watch 或在等待期间对设备做操作）'
@@ -396,7 +406,8 @@ export const eventsCommand: Command = {
               : '  frame=gone（seq ' + String(f.seq) + ' 已滚出 L0，取不到了）'
           human.push('  ' + JSON.stringify(e) + anchor)
         }
-        return { exitCode: EXIT.OK, human, data: r }
+        /* 截图失败时"没有事件"不等于"没有变化"，已收到的事件照给 */
+        return { ...(captureError ? fail('STREAM', captureError) : { exitCode: EXIT.OK }), human, data: r }
       })
     } catch (e) {
       return daemonFail(e, '事件环只在 daemon 存活期间保留；一次性 CLI 请用 --watch <ms> 现场采集')

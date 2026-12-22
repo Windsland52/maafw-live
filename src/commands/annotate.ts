@@ -104,13 +104,13 @@ export const annotateCommand: Command = {
           resourceDir = off.paths[0]
         }
         /* 一次性命令缓冲为空：先截一帧（用完即删，不留临时文件）。库帧路径不截帧——源已固定。 */
-        if (!offline && seq === undefined) {
-          await seedObservation(client, 'annotate')
-        }
+        const seed = !offline && seq === undefined ? await seedObservation(client, 'annotate') : {}
+        if (seed.error) return fail('ANNOTATE', seed.error, '设备是否已连接：device 看目标，会话里 frame status 看连接', EXIT.FINDINGS)
+        const frameSeq = seq ?? seed.seq
         const emitCrops = argPath(ctx, typeof ctx.values['emit-crops'] === 'string' ? ctx.values['emit-crops'] : undefined)
         const r = await annotate(client, {
           ...(offline ? { kfSource } : {}),
-          ...(!offline && seq !== undefined ? { seq } : {}),
+          ...(!offline && frameSeq !== undefined ? { seq: frameSeq } : {}),
           ...(out ? { out } : {}),
           ...(resourceDir ? { resourceDir } : {}),
           ...(roi ? { roi } : {}),

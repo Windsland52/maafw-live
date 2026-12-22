@@ -37,11 +37,11 @@ export const colorCommand: Command = {
         const s = await ensureSession(client, o)
         /* 一次性命令缓冲为空：先截一帧产生观测（screencap 现在进环，有捕获身份）。
          * 截帧文件用完即删——它只是观测载体，既不落用户 cwd，也不留在临时目录。 */
-        if (seq === undefined) {
-          await seedObservation(client, 'color')
-        }
+        const seed = seq === undefined ? await seedObservation(client, 'color') : {}
+        if (seed.error) return fail('COLOR_PROBE', seed.error, '设备是否已连接：device 看目标，会话里 frame status 看连接', EXIT.FINDINGS)
+        const frameSeq = seq ?? seed.seq
         const r = await colorProbe(client, {
-          ...(seq !== undefined ? { seq } : {}),
+          ...(frameSeq !== undefined ? { seq: frameSeq } : {}),
           ...(roi ? { roi } : {}),
         })
         if (r.ok === false) {

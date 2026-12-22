@@ -145,14 +145,14 @@ export const cropCommand: Command = {
         }
         /* L0 是进程态：一次性命令先截一帧产生观测（截帧文件用完即删，不落用户 cwd、也不留在临时目录）。
          * 库帧路径不截帧——源已经固定，重截只会拿到另一个时刻。 */
-        if (kfSource === undefined && seq === undefined) {
-          await seedObservation(client, 'crop')
-        }
+        const seed = kfSource === undefined && seq === undefined ? await seedObservation(client, 'crop') : {}
+        if (seed.error) return fail('TPL_CROP', seed.error, '设备是否已连接：device 看目标，会话里 frame status 看连接', EXIT.FINDINGS)
+        const frameSeq = seq ?? seed.seq
         const r = await tplCrop(client, {
           ...(roi ? { roi } : {}),
           ...(point ? { point } : {}),
           ...(pad !== undefined ? { pad } : {}),
-          ...(kfSource === undefined && seq !== undefined ? { seq } : {}),
+          ...(kfSource === undefined && frameSeq !== undefined ? { seq: frameSeq } : {}),
           ...(kfSource ? { kfSource } : {}),
           ...(out ? { out } : {}),
           resourceDir,
