@@ -184,18 +184,22 @@ test('嵌套 option：父 case 生效后按声明序合并子项（晚于父级�
   assert.deepEqual(flat(r.override), { P: { mode: 'child', extra: 1 } })
 })
 
-test('无取值：select 无 default/preset → 告警；input 没有模板 → 不打扰', () => {
+test('无取值：select/switch 取首个 case，checkbox 空选，一个 case 都没有才告警；input 没有模板 → 不打扰', () => {
   const loaded = mkLoaded({
     options: {
-      novalue: { name: 'novalue', type: 'select', cases: [{ name: 'x', pipelineOverride: { Q: 1 } }] },
+      deliver: { name: 'deliver', type: 'switch', cases: [{ name: 'No', pipelineOverride: { Trade: { next: [] } } }, { name: 'Yes', pipelineOverride: {} }] },
+      plain: { name: 'plain', type: 'select', cases: [{ name: 'Yes', pipelineOverride: {} }, { name: 'No', pipelineOverride: { Q: { next: [] } } }] },
+      multi: { name: 'multi', type: 'checkbox', cases: [{ name: 'x', pipelineOverride: { X: { enabled: true } } }] },
+      empty: { name: 'empty', type: 'select', cases: [] },
       bare: { name: 'bare', type: 'input', inputs: [{ name: 'n' }] },
     },
-    globalOption: ['novalue', 'bare'],
+    globalOption: ['deliver', 'plain', 'multi', 'empty', 'bare'],
   })
   const r = computePipelineOverride({ loaded, controllerName: null, resourceName: null, taskName: null })
-  assert.equal(flat(r.override).Q, undefined)
-  assert.equal(r.warns.filter((w) => w.includes('novalue') && w.includes('无 preset')).length, 1)
-  assert.ok(!r.warns.some((w) => w.includes('bare')), '没有模板 = 没有东西会丢，不打扰')
+  assert.deepEqual(r.override, [{ Trade: { next: [] } }], '与图形客户端一致：没选过就是第一项')
+  assert.ok(r.applied.some((l) => /deliver=No（global_option，via first-case）/.test(l)), JSON.stringify(r.applied))
+  assert.equal(r.warns.length, 1, JSON.stringify(r.warns))
+  assert.match(r.warns[0], /empty.*没有声明任何 case/)
 })
 
 test('input：option 级模板 + 字段取值 → 整串按 pipeline_type 转型，片段用文本', () => {
@@ -254,6 +258,29 @@ test('input：取值优先级 CLI --option > preset > 字段 default', () => {
     9,
     'CLI 按次取值压过 preset（本地约定：协议未规定优先级）',
   )
+})
+
+test('input 的空串默认值：文本字段保留，数字字段当没有，都不能让整条模板连同用户给的字段一起丢', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'maafw-empty-default-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(dir, 'interface.json'), JSON.stringify({
+    interface_version: 2,
+    controller: [{ name: 'C1', type: 'Adb' }],
+    global_option: ['mat'],
+    option: {
+      mat: {
+        type: 'input',
+        inputs: [{ name: 'target', default: '100' }, { name: 'candy', default: '' }, { name: 'unused', pipeline_type: 'int', default: '' }],
+        pipeline_override: { Plan: { attach: { target: '{target}', candy: '{candy}' } } },
+      },
+    },
+  }))
+  const loaded = loadInterface(dir)
+  const r = computePipelineOverride({
+    loaded, controllerName: null, resourceName: null, taskName: null, optionFields: { mat: { target: '5000' } },
+  })
+  assert.deepEqual(r.override, [{ Plan: { attach: { target: '5000', candy: '' } } }])
+  assert.deepEqual(r.warns, [])
 })
 
 test('input password 字段：值进 tokens，applied 回显掩码（v2.10.0：不得把原文写进输出/日志）', () => {
@@ -379,7 +406,7 @@ test('取值指向未声明 case → 告警跳过该 case', () => {
   })
   const r = computePipelineOverride({ loaded, controllerName: null, resourceName: null, taskName: null })
   assert.equal(flat(r.override).G, undefined)
-  assert.ok(r.warns.some((w) => w.includes('phantom') && w.includes('不是已声明的 case')))
+  assert.ok(r.warns.some((w) => w.includes('phantom') && w.includes('不是已声明的 case') && w.includes('可选：real')))
 })
 
 test('同节点跨层字段共存，同字段后者替换（框架逐层继承的等价断言）', () => {
