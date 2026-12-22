@@ -73,7 +73,7 @@ const HELP = [
   '  touchdown <x> <y> | touchmove <x> <y> | touchup       裸触点原语（跨命令维持同一次按压）',
   '  reco <type> [k=v ...] [--param-file p.json] [--image f.png|kf:…] [--seq n] [--from-kf kf:…] [--resource-dir d] [--sweep json]',
   '       reco [--node-file node.json | --node-name <节点名>]   （资源取整条链；节点来源与参数来源互斥）',
-  '       识别单测。缺省用会话缓冲最新帧（L1 小图，roi 要按该图尺寸给）；--image 走文件',
+  '       识别单测。缺省用会话缓冲最新帧（原图还在就用原图，roi 用控制器坐标）；--image 走文件',
   '       （控制器空间，roi 用 ctrl 坐标）；--from-kf 走库内留存帧、离线。roi 必须给数组：',
   '       `roi=1,2,3,4`（逗号写法即可，不必写方括号）。',
   '  kf status | kf promote [seq|latest] [--note s] | kf list | kf resolve <kf:...>',
@@ -644,8 +644,9 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
             }
             case 'events': {
               const n = Number(tokens[1] ?? 10)
-              const evs = client.events.events.slice(-n)
-              out('事件 ' + evs.length + ' 条（共 ' + client.events.events.length + '）')
+              const listed = await act.eventsList(client, { limit: n })
+              const evs = listed.events ?? []
+              out('事件 ' + evs.length + ' 条（共 ' + (listed.total ?? 0) + '）')
               /* 每条事件显式带出画面锚点：seq 单独给没有用（L0 是滚动淘汰的，得知道还能不能取到）。
                * 保留 `short(e, 200)` 的其余字段，但锚点不能被截断掉——它是这条事件唯一可行动的部分。 */
               for (const e of evs) {
@@ -995,6 +996,7 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
               }
               /* roi 越界：repl 没有单命令退出码（末行统一 EXIT.OK），照本文件既有惯例
                * 「打印显式错误 + break」；一次性 CLI 侧同一判据走 EXIT.FINDINGS。 */
+              if (r.warn) out('警告：' + String(r.warn))
               const meta = r.meta as { w?: unknown; h?: unknown } | undefined
               const oob = roiOutOfBounds(
                 nodeSource ? undefined : (typeof effectiveParam.roi === 'object' ? (effectiveParam.roi as number[]) : undefined),

@@ -97,6 +97,29 @@ test('CLI reco：roi 越出图像尺寸 → FINDINGS(3) 且明确说"用错空�
   assert.match(err, /480x270/, err)
 })
 
+test('CLI reco：退回小图时警告进人读输出与信封、退 3，不给阈值建议；越界也保留来源', async () => {
+  const meta = { seq: 5, w: 480, h: 270, ctrlW: 1280, ctrlH: 720, source: 'l1-ring', degraded: true }
+  const best = { box: [0, 0, 9, 9], score: 0.95 }
+  const replies = {
+    reco_test: {
+      ok: true, type: 'TemplateMatch', meta, warn: '原图已淘汰',
+      results: [{ param: {}, ms: 1, ok: true, detail: { hit: true, detail: { all: [best], best, filtered: [best] } } }],
+    },
+  }
+  const args = (roi) => ['reco', '--kind', 'adb', '--target', 'stub', '--seq', '5', '--resource-dir', HERE,
+    '--type', 'TemplateMatch', '--param', JSON.stringify({ template: 't.png', ...(roi ? { roi } : {}) })]
+  const text = await runCli(args(), replies)
+  assert.equal(text.code, 3, text.out + text.err)
+  assert.match(text.out, /警告：原图已淘汰/)
+  assert.doesNotMatch(text.out, /threshold 起点建议/)
+  const env = JSON.parse((await runCli([...args(), '--json'], replies)).out)
+  assert.deepEqual(env.warnings, ['原图已淘汰'])
+  assert.equal(env.data.thresholdSuggestion, undefined)
+  const oob = JSON.parse((await runCli([...args([600, 300, 60, 40]), '--json'], replies)).out)
+  assert.equal(oob.error.code, 'ROI_OUT_OF_BOUNDS')
+  assert.deepEqual([oob.warnings, oob.data.meta], [['原图已淘汰'], meta])
+})
+
 test('CLI reco：roi 负坐标 → FINDINGS(3)（右下落在画面里，旧判据漏判）', async () => {
   const { code, err } = await runCli(
     ['reco', '--type', 'TemplateMatch', '--resource-dir', HERE, '--image', IMAGE,

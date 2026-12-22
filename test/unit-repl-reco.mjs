@@ -471,3 +471,20 @@ test('repl reco：一例报错 + 一例真未命中 → 两行都给（报错不
   assert.match(out, /识别调用报错 1 例（\[报错\]，不是未命中）：识别调用报错：boom/, out)
   assert.match(out, /未命中原因：OCR 模型不在资源链里/, '报错不能把另一例的真未命中吞掉：' + out)
 })
+
+test('repl reco：退回小图的警告单独一行，roi 越界时也不丢', async () => {
+  const { out } = await runRepl(['reco TemplateMatch template=t.png roi=600,300,60,40 --seq 5 --resource-dir ' + HERE.replaceAll('\\', '/'), 'quit'], {
+    MAAFW_STUB_REPLIES: JSON.stringify({ reco_test: { warn: '原图已淘汰', meta: { seq: 5, w: 480, h: 270, degraded: true }, results: [] } }),
+  })
+  assert.match(out, /警告：原图已淘汰/)
+  assert.match(out, /roi 越出图像/)
+})
+
+test('repl events：每次向 daemon 现查，锚点是现在的可取性', async () => {
+  const { out, requests } = await runRepl(['events 3', 'quit'], {
+    MAAFW_STUB_REPLIES: JSON.stringify({ events_list: { total: 9, events: [{ type: 'change', seq: 7, frame: { seq: 7, retained: 'gone' } }] } }),
+  })
+  assert.equal(requests.find((r) => r.cmd === 'events_list')?.limit, 3)
+  assert.match(out, /事件 1 条（共 9）/)
+  assert.match(out, /frame=gone（seq 7/)
+})
