@@ -38,6 +38,8 @@ test('init 握手：回执可读（framesDir / daemonId / kfQuota），不再被
   assert.equal(r.ok, true, JSON.stringify(r))
   assert.equal(r.data.daemonId, 'stub-daemon-0001')
   assert.match(r.data.framesDir, /frames$/)
+  while (!c.logTail().length) await new Promise((res) => setTimeout(res, 5))
+  assert.deepEqual(c.logTail(), ['[ERR] 真正的日志'], '触点坐标流水不能把有用的日志挤出去')
   assert.equal(r.data.kfQuota, 1073741824)
   /* 只钉"握手没被记成失败"：桩 daemon 在 init 回执后**紧接着**会推一条 stream_stopped，
    * 那条按设计会进错误环——断言整个环为空会变成时序竞态（Node 24 / ubuntu 上真红过一次）。 */
