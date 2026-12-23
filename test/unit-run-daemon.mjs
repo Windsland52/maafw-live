@@ -35,6 +35,7 @@ const good = bundle('good', {
   Plain: { action: 'DoNothing' },
   Slow: { action: 'Custom', custom_action: 'Slow' },
   StopSelf: { action: 'Custom', custom_action: 'StopSelf', next: ['Plain'] },
+  Loop: { action: 'DoNothing', pre_delay: 0, post_delay: 0, next: ['Loop'] },
 })
 
 test.before(async () => {
@@ -253,4 +254,15 @@ test('绑定给得出加载详情（6.x）时：错误里点名文件与节点�
   assert.equal(r.code, 'RESOURCE_LOAD')
   assert.match(r.error, /文件 a\.json 节点 N 字段 roi/)
   assert.deepEqual(r.errors, errors)
+})
+
+/* 放最后：断开之后控制器就没了 */
+test('流水线还在转时断开：等它停下再拆，不会和通知回调互相等到卡死', opt, async () => {
+  const from = S.events.length
+  const running = run('Loop', { timeoutMs: 0 })
+  while (S.events.length < from + 20) await sleep(5)
+  assert.equal((await handlers.disconnect({})).ok, true)
+  const { record } = await running
+  assert.deepEqual([record.stopped, record.stopReason], [true, 'run_stop'])
+  assert.deepEqual([S.ctrl, S.tasker], [null, null])
 })

@@ -650,6 +650,12 @@ async function cmdConnect(args) {
 async function cmdDisconnect() {
   await cmdRunStop()
   if (S.stream) await cmdStreamStop()
+  /* 任务真正停下才能拆：流水线还在转时销毁 tasker，会和它的通知回调互相等，整个进程卡死 */
+  const giveUp = performance.now() + STOP_SETTLE_MS + 2 * SHOT_WAIT_MS
+  while ((S.runActive || S.tasker?.running === true) && performance.now() < giveUp) await sleep(50)
+  if (S.tasker?.running === true) {
+    return { ok: false, code: 'RUN_BUSY', error: '任务已要求停止，但它的动作一直没结束，现在拆连接会卡死：等它结束再断开，或直接结束会话' }
+  }
   await cleanupAgents()
   if (S.tasker) { try { S.tasker.destroy() } catch (e) { /* ignore */ } S.tasker = null }
   /* tasker 收掉之后再放 Resource：顺序反了会让还在引用的 tasker 拿到已销毁的句柄 */

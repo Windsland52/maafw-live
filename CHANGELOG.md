@@ -60,6 +60,7 @@ maafw-live 的重要更改记录。格式参考 [Keep a Changelog](https://keepa
   多个 agent 有一个失败时已启动的一并收掉；interface 里固定的 `identifier` 会传给 daemon。握手限 60 秒（此前因类型写错从未生效），
   `stop` 可以打断；连上后不限制自定义动作的时长。
 - **资源加载失败有原因**：`run` 返回 `RESOURCE_LOAD` 并指出第几段，绑定支持时还给出文件、节点与字段；`reco` 同。
+- **任务在跑时 `disconnect` 不再卡死后台**：先等任务真正停下再拆；此前流水线还在转时会和通知回调互相等，只能强杀。
 - **停止后等动作收尾**：最多 10 秒，超过则 `record.stillRunning`。任务真正结束前，新的 `run`、输入、`connect` 与 `reco --act`
   返回 `RUN_BUSY`，不和旧动作抢设备。任务自己停的记 `stopReason:"cancelled"`，不误报成超时。
 - `timing` 与 `run` 共用同一份项目装配：任务不支持当前控制器时拒绝，装配告警进 `warnings`。

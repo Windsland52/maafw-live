@@ -74,7 +74,7 @@ export const deviceList = (c: DaemonClient, kind: 'all' | 'adb' | 'win32' = 'all
   c.call<DeviceLike[]>('device_list', { kind }, 40000)
 export const connect = (c: DaemonClient, args: Record<string, unknown>) =>
   c.call<ConnectSession>('connect', args, 40000)
-export const disconnect = (c: DaemonClient) => c.call<{ ok: boolean }>('disconnect', {}, 20000)
+export const disconnect = (c: DaemonClient) => c.call<{ ok: boolean; code?: string; error?: string }>('disconnect', {}, 20000)
 export const screencap = (c: DaemonClient, out?: string) =>
   c.call<Record<string, unknown>>('screencap', out ? { out } : {}, 30000)
 

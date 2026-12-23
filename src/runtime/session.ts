@@ -61,9 +61,11 @@ export function currentSession(client: DaemonClient): SessionState | undefined {
   return undefined
 }
 
-export function disconnectSession(client: DaemonClient) {
-  sessions.delete(client)
-  return disconnect(client)
+export async function disconnectSession(client: DaemonClient): ReturnType<typeof disconnect> {
+  const r = await disconnect(client).catch((e: unknown) => { sessions.delete(client); throw e })
+  /* 任务停不下来时没有断开，连接还在 */
+  if (r.ok) sessions.delete(client)
+  return r
 }
 
 async function reconnect(client: DaemonClient, args: Record<string, unknown>, plan?: ProjectPlan, notes?: string[]): Promise<SessionState> {

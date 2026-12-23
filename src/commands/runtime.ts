@@ -282,6 +282,7 @@ export const disconnectCommand: Command = {
     try {
       return await withDaemon(ctx, async (client) => {
         const r = await disconnectSession(client)
+        if (!r.ok) return { ...fail(r.code ?? 'DISCONNECT', r.error ?? '断开失败', undefined, EXIT.FINDINGS), data: r }
         return { exitCode: EXIT.OK, human: ['已断开：' + JSON.stringify(r)], data: r }
       })
     } catch (e) {
