@@ -288,6 +288,8 @@ export function loadInterface(dir: string): LoadedInterface {
   try {
     raw = parseJsonc(readFileSync(file, 'utf8'))
   } catch (e) {
+    /* 可能只是正被编辑器占着：不记指纹，下次再读一遍 */
+    base.stamp[file] = ''
     return { ...base, problems: [{ message: 'interface.json 解析失败：' + String((e as Error).message) }] }
   }
   const o = obj(raw)
@@ -566,6 +568,7 @@ export function loadInterface(dir: string): LoadedInterface {
     try {
       child = obj(parseJsonc(readFileSync(childFile, 'utf8')))
     } catch (e) {
+      base.stamp[childFile] = ''
       problems.push({ message: 'import 文件读取/解析失败：' + rel + '（' + String((e as Error).message) + '）' })
       continue
     }

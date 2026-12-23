@@ -54,8 +54,8 @@ export interface SessionState {
 interface SavedSession {
   state: SessionState
   generation: number
-  /** 建立这条连接的参数：重新解析资源要用 */
-  options: SessionOptions
+  /** 重新解析资源要用的连接参数；`--option` 的取值不留（可能有密码字段） */
+  options: Pick<SessionOptions, 'project' | 'resource' | 'cwd'>
 }
 const sessions = new WeakMap<DaemonClient, SavedSession>()
 
@@ -126,7 +126,8 @@ async function reconnect(client: DaemonClient, options: SessionOptions, args: Re
     ...(plan ? { plan, notes } : {}),
     ...(conn.streamStopped === true ? { streamStopped: true } : {}),
   }
-  sessions.set(client, { state, options, generation: client.stats().restarts })
+  const { project, resource, cwd } = options
+  sessions.set(client, { state, options: { project, resource, cwd }, generation: client.stats().restarts })
   return state
 }
 

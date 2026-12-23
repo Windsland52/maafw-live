@@ -124,6 +124,19 @@ test('项目根后来多出一份更优先的 interface.json 也算改动', (t) 
   assert.equal(interfaceChanged(dir, loaded), true)
 })
 
+test('读失败的文件不算读过：可能只是正被编辑器占着，下次要再读', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'maafw-retry-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  writeFileSync(join(dir, 'interface.json'), '{"interface_version":2,"import":["tasks.json"]}')
+  writeFileSync(join(dir, 'tasks.json'), '{}')
+  assert.equal(interfaceChanged(dir, loadInterface(dir)), false)
+  for (const file of ['tasks.json', 'interface.json']) {
+    writeFileSync(join(dir, file), '{')
+    assert.equal(interfaceChanged(dir, loadInterface(dir)), true, file)
+    writeFileSync(join(dir, file), file === 'tasks.json' ? '{}' : '{"interface_version":2}')
+  }
+})
+
 test('接口文件从 assets/ 换到项目根：重连前附加资源仍按原目录找', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'maafw-moved-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
