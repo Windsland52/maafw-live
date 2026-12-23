@@ -35,7 +35,7 @@ maafw-live 的重要更改记录。格式参考 [Keep a Changelog](https://keepa
   离线关键帧读侧（`kf resolve` / `crop --from-kf` 等）的缺省库根跟随 `MAAFW_LIVE_RUN_DIR`，与 daemon 写入侧同一 `frames/`。
 - **select / switch 没有取值也没有 `default_case` 时取第一个 case**，checkbox 按空选，与图形客户端一致。此前整层跳过、落回
   资源原值，行为可能与默认相反。`run` / `timing` 的 `--option` 写错选项名、字段名或取值时，在 pretask 与连接之前退 2
-  （`OPTION_INVALID`，列出可选项）。input 的空字符串默认值不再被当成没有默认值而连累整条模板。
+  （`OPTION_INVALID`，列出可选项）。checkbox 多选按声明顺序合并（协议要求），此前按勾选先后，结果会随顺序变。input 的空字符串默认值不再被当成没有默认值而连累整条模板。
 - **调用预算与超时语义**：任务时限与调用等待时限分开命名——`run --timeout` 原值只决定 daemon 何时
   `post_stop`（`0` = 不自动停）；客户端等待按任务时限 + 准备 / 收尾余量计算，`run --timeout 0` 的
   24h 是**等待上限**，不是任务停止时间。`run --session` 转发不再被固定 600s 提前截断，首次启动 /

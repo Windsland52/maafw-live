@@ -151,7 +151,7 @@ export function invalidOptionValue(loaded: LoadedInterface, ctx: Pick<OptionValu
   const cases = ctx.optionCases ?? {}
   const fields = ctx.optionFields ?? {}
   for (const name of [...Object.keys(cases), ...Object.keys(fields)]) {
-    const o = loaded.options[name]
+    const o = Object.hasOwn(loaded.options, name) ? loaded.options[name] : undefined
     if (!o) return '--option 的选项 ' + name + ' 没有在 interface 里定义'
     const declared = [...(o.inputs ?? []), ...(o.hotkeys ?? [])].map((f) => f.name)
     const byField = o.type === 'input' || o.type === 'hotkey'
@@ -332,14 +332,15 @@ export function computePipelineOverride(input: OverrideInput): OverrideResult {
       }
     }
     for (const cname of v.cases) {
-      const c = o.cases.find((x: OptionCase) => x.name === cname)
-      if (!c) {
+      if (!o.cases.some((x) => x.name === cname)) {
         warns.push('option ' + name + ' 的取值 ' + cname + ' 不是已声明的 case，已跳过（可选：' + o.cases.map((x) => x.name).join(' / ') + '）')
-        continue
       }
+    }
+    /* 协议：checkbox 按 cases[] 的声明顺序合并，与勾选先后无关 */
+    for (const c of o.cases.filter((x: OptionCase) => v.cases.includes(x.name))) {
       if (c.pipelineOverride && Object.keys(c.pipelineOverride).length) {
         layers.push(c.pipelineOverride)
-        applied.push(name + '=' + cname + '（' + level + '，via ' + v.via + '）')
+        applied.push(name + '=' + c.name + '（' + level + '，via ' + v.via + '）')
       }
       /* 嵌套子 option：父 case 生效后按声明顺序合并（更具体，晚于父级） */
       for (const child of c.option ?? []) mergeOption(child, level + ' > ' + name, [...chain, name])

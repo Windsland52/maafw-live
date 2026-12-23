@@ -170,6 +170,7 @@ test('--option 写错选项名、字段、取值或写法 → OPTION_INVALID，�
   project.loaded.options.mat = { name: 'mat', type: 'input', cases: [], inputs: [{ name: 'target', pipelineType: 'int' }] }
   for (const [optionCases, optionFields, expected] of [
     [{ taskOptt: 'b' }, {}, /taskOptt 没有在 interface 里定义/],
+    [{ toString: 'b' }, {}, /toString 没有在 interface 里定义/],
     [{ taskOpt: 'B' }, {}, /taskOpt 没有取值 B（可选：a \/ b）/],
     [{ taskOpt: ['a', 'b'] }, {}, /只能给一个取值/],
     [{ taskOpt: [] }, {}, /只能给一个取值/],

@@ -826,3 +826,14 @@ test('planController：macos title_regex → macosTitleRegex；screencap/input �
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('checkbox：按 cases 的声明顺序合并，与勾选先后、重复勾选无关', () => {
+  const loaded = mkLoaded({
+    options: { K: { name: 'K', type: 'checkbox', cases: ['A', 'B'].map((name) => ({ name, pipelineOverride: { N: { expected: name } } })) } },
+    globalOption: ['K'],
+  })
+  for (const picked of [['A', 'B'], ['B', 'A'], ['B', 'A', 'B']]) {
+    const r = computePipelineOverride({ loaded, controllerName: null, resourceName: null, taskName: null, optionCases: { K: picked } })
+    assert.deepEqual(r.override, [{ N: { expected: 'A' } }, { N: { expected: 'B' } }], picked.join())
+  }
+})
