@@ -251,6 +251,7 @@ const S = {
   events: [],                          // {type:'change'|'stable', seq, t, diff, dur?}
   framesMeta: [],                      // {seq,t,hash,diff,w,h}（元数据）
   quietNow: false, stableCount: 0,
+  changeHead: 0,                       // 当前这簇变化的开头帧 seq
   lastPng: null,
   runActive: false,
   /* 本次 run 的身份：stop 按 id 生效，覆盖准备阶段。不得在准备结束时无条件清掉停止旗。 */
@@ -767,7 +768,7 @@ function pushFrame(dec, png) {
     try { fs.writeFileSync(tmp, preview); fs.renameSync(tmp, S.previewPath) } catch (e) { /* 落盘失败不致命 */ }
   }
   send({ kind: 'frame', meta, preview: S.previewPath })
-  /* 变化 / 稳定事件（400ms 窗口合并）；每个事件在锚区只占一张：合并时换成簇内最新那帧。
+  /* 变化 / 稳定事件（400ms 窗口合并）；每个事件在锚区最多两张：开头那帧和合并后最新那帧。
    * 双阈值：全局位差率管分布式小变化，分块亮度差管局部小区域变化（小区域位差占比低，
    * 单看全局阈值会漏检且漏检导致降频加剧漏检）。变化事件携带变化区域 bbox（小图与控制器两套坐标）。 */
   let changed = null
@@ -785,7 +786,8 @@ function pushFrame(dec, png) {
     if (last && last.type === 'change' && fr.t - last.t < 400) {
       /* 合并同簇：seq/t/diff 前移，**frame 锚点必须跟着前移**——否则事件指向的是簇内第一帧，
        * 而调用方看到的 t/seq 是最后一帧，锚点与内容对不上（同一类"回执与事实不符"）。 */
-      S.l0.anchor = S.l0.anchor.filter((x) => x.seq !== last.seq || x.source !== 'change')
+      /* 开头那帧留着：推送只在开头发一次，消费推送的一方手里只有它的 seq */
+      S.l0.anchor = S.l0.anchor.filter((x) => x.seq !== last.seq || x.source !== 'change' || x.seq === S.changeHead)
       last.t = fr.t; last.seq = fr.seq; last.diff = Math.max(last.diff, diff)
       l0AnchorAdd({ ...l0, source: 'change' })
       last.frame = eventFrameAnchor(fr.seq)
@@ -794,6 +796,7 @@ function pushFrame(dec, png) {
        * 反过来的话刚发出的 change/stable 事件会自报 `retained:'gone'`——明明它自己就是
        * 触发入锚区的那一帧（实测就是这么错了一次）。 */
       l0AnchorAdd({ ...l0, source: 'change' })
+      S.changeHead = fr.seq
       pushEvent({
         type: 'change', seq: fr.seq, t: fr.t, diff: Math.round(diff * 1000) / 1000,
         ...(changed ? { blocks: changed.blocks.length, region: changed.region } : {}),

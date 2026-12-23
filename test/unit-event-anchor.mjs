@@ -135,15 +135,16 @@ function addResource(dir) {
     writeFileSync(join(dir, 'pipeline', 'a.json'), JSON.stringify({ A: { action: 'DoNothing' } }))
 }
 
-test('连续动画只占一个锚位：点击前的帧不被冲掉，锚点是簇内最新一帧', (t) => {
+test('连续动画最多占两个锚位：点击前的帧不被冲掉，留下开头一帧（推送里报的）和最新一帧', (t) => {
     fresh(t, { rollCap: 2, anchorCap: 4 })
     const before = capture(30)
     S.l0.anchor.push({ ...before, source: 'action-before' })
-    for (let i = 0; i < 20; i++) capture(i % 2 ? 60 : 200)
+    const head = capture(200)
+    for (let i = 1; i < 20; i++) capture(i % 2 ? 60 : 200)
     const changes = S.events.filter((e) => e.type === 'change')
+    assert.equal(changes.length, 1, '前提：全部合并成一个事件')
     assert.ok(S.l0.anchor.some((e) => e.seq === before.seq), '动作帧被动画冲掉了：' + JSON.stringify(S.l0.anchor.map((e) => e.seq)))
-    assert.equal(S.l0.anchor.filter((e) => e.source === 'change').length, changes.length, '每个 change 事件一张')
-    assert.ok(S.l0.anchor.some((e) => e.seq === changes.at(-1).seq))
+    assert.deepEqual(S.l0.anchor.filter((e) => e.source === 'change').map((e) => e.seq), [head.seq, changes[0].seq])
 })
 
 test('锚区淘汰先丢画面事件，动作 / 节点锚点留到最后', (t) => {
@@ -152,6 +153,13 @@ test('锚区淘汰先丢画面事件，动作 / 节点锚点留到最后', (t) =
     S.l0.bytesCap = 16 * 2
     l0EvictToBudget()
     assert.deepEqual(S.l0.anchor.map((e) => e.seq), [1, 3])
+
+    /* 按张数超限走的是另一条路 */
+    Object.assign(S.l0, { anchor: [ent(1, 'action-before'), ent(2, 'stable'), ent(3, 'node-ok')], bytesCap: 0 })
+    S.seq = 100
+    capture(30)
+    const moved = capture(200)
+    assert.deepEqual(S.l0.anchor.map((e) => e.seq), [1, 3, moved.seq])
 })
 
 test('滚出环形缓冲但原图还在：frame_get 按 seq 取得到；events_list 按现状报可取性', async (t) => {
