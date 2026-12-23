@@ -463,9 +463,12 @@ function buildLinuxConfig(m, args) {
 
 async function cmdConnect(args) {
   const m = loadMaa()
+  /* 先摘下再收：收 agent 要一会儿，这期间来的命令不能再用旧控制器 */
+  const { ctrl: old } = S
+  S.ctrl = null
   /* 上一轮 run 的 agent 还挂在旧控制器上：控制器先没了，之后收它会段错误 */
   await cleanupAgents()
-  if (S.ctrl) { try { S.ctrl.destroy() } catch (e) { /* ignore */ } S.ctrl = null }
+  if (old) { try { old.destroy() } catch (e) { /* ignore */ } }
   /* 旧控制器已销毁：分辨率缓存不能留到下一次连接——连接失败时它会是上一台的尺寸，
    * 让 spaceCheck / stream_status 把旧空间当成当前空间。 */
   S.fullW = 0; S.fullH = 0
