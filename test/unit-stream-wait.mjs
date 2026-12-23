@@ -216,6 +216,11 @@ test('等待途中停流、停了又起、或之前动过但截图已失败：wa
   const r = await handlers.wait({ mode: 'change', quiet: 10000 })
   assert.equal(r.ok, false, JSON.stringify(r))
   assert.match(r.error, /截图失败/)
+  /* 刚恢复、还没截下一张：不能拿之前的失败次数报错 */
+  cam.next = null
+  cam.status = 3000
+  const back = await handlers.wait({ mode: 'stable', quiet: 300, timeout: 5000 })
+  assert.equal(back.satisfied, true, JSON.stringify(back))
   await handlers.stream_stop()
   assert.deepEqual([handlers.stream_status().failStreak, handlers.stream_status().lastError], [0, null])
 })

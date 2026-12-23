@@ -1212,6 +1212,7 @@ async function cmdWait(args) {
   let movedAt = 0         // roi 内最近一次变化的帧时刻
   let lastMove = 0        // 最近一次画面变化（含整帧 change 事件）
   let lastDiff = null
+  const failsBefore = S.streamFails
   S.waiters++
   /* 降频中的循环可能要近 1 秒后才截下一张：立刻补一拍 */
   if (S.streamTimer) scheduleTick(0)
@@ -1219,10 +1220,12 @@ async function cmdWait(args) {
     for (;;) {
       if (gen !== S.streamGen) return { ok: false, error: '等待期间帧流停过（stream stop 或重新 connect）：前后画面接不上，重新 wait' }
       /* 单次失败可能只是瞬时，连着两次才算设备出了问题 */
-      if (S.streamFails >= 2) {
+      if (S.streamFails >= 2 && S.streamFails !== failsBefore) {
         return { ok: false, error: '帧流连续 ' + S.streamFails + ' 次截图失败，没有新画面可判：' + S.streamError }
       }
       if (Date.now() - t0 >= timeout) break
+      /* 命令之前就在失败：设备可能已经恢复，等出下一张的结果再说 */
+      if (S.streamFails >= 2) { await sleep(50); continue }
       for (const fr of S.ring) {
         if (fr.seq <= (last ? last.seq : startSeq)) continue
         if (fr.seq > startSeq) first ??= fr
