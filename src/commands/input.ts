@@ -160,6 +160,7 @@ export const keyCommand: Command = {
     const miss = needSession(o, ctx)
     if (miss) return miss
     const [code] = numbers(ctx, ['code'])
+    if (!Number.isInteger(code) || code <= 0) throw new UsageError('code 必须是正整数键码：' + code)
     return inject(ctx, o, { kind: 'key', code }, (r) => ['已按键 ' + code + '，' + String(r.ms) + 'ms'])
   },
 }

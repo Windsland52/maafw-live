@@ -77,6 +77,7 @@ test('REPL 输入校验：空参/非数字只报用法且零请求，合法参�
 test('REPL 输入校验：keys 全非法时不发请求；非法 --duration 也不发', async () => {
   const { out, requests } = await runRepl([
     'keys',                       // 空参：至少一个正整数键码
+    'key -3',                     // 键码没有负数
     'keys xyz',                   // 非数字
     'keys 17,abc',                // 有一个写错就整条不发
     'press 100 200 --duration abc', // 位置对、旗标非法

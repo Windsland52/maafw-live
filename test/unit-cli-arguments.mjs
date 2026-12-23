@@ -74,6 +74,7 @@ test('写错的数字和多余的位置参数一律退 2，不下发任何请求
     [['press', '1', '2', '--duration='], /--duration/],
     [['press', '1', '2', '--duration=-1'], /--duration/],
     [['key', ''], /code 必须是数字/],
+    [['key', '-3'], /code 必须是正整数/],
     [['dbclick', '1', '2', '--gap', 'x'], /--gap/],
     [['click', '1', '2', '--pressure', 'x'], /--pressure/],
     [['connect', '--kind', 'adb', '--short-side', 'abc'], /--short-side/],

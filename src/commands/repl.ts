@@ -833,7 +833,7 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
               break
             case 'key': {
               const a = nums(tokens, 1, 1)
-              if (!a) { out('用法：key <code>（Android KeyEvent 码：3=Home、4=返回）'); break }
+              if (!a || !Number.isInteger(a[0]) || a[0] <= 0) { out('用法：key <code>（Android KeyEvent 码：3=Home、4=返回）'); break }
               out(short(await act.input(client, { kind: 'key', code: a[0] })))
               break
             }
