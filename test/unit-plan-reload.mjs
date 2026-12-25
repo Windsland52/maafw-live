@@ -1,7 +1,7 @@
 /** 会话沿用已解析的项目计划时，接口文件改了要跟上：改任务选项没反应，会被误判成改法不对。 */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { dispatchArgv } from '../lib/commands/dispatch.js'
@@ -39,8 +39,14 @@ test('会话里改了接口文件：下一次 run 用新内容，不重连；读
     interface_version: 2, name: 'p', controller: [{ name: 'C', type: 'Adb', ...extra }],
     resource: [{ name: 'R', path: ['res'] }], import: ['tasks.json'],
   })
-  writeFileSync(join(dir, 'interface.json'), main())
-  writeFileSync(join(dir, 'tasks.json'), task(1))
+  const fixed = new Date('2026-10-01T00:00:00Z')
+  function write(name, text) {
+    const file = join(dir, name)
+    writeFileSync(file, text)
+    utimesSync(file, fixed, fixed)
+  }
+  write('interface.json', main())
+  write('tasks.json', task(1))
 
   const client = fakeClient({
     device_list: [{ kind: 'adb', id: 'stub', name: 'Stub' }],
@@ -54,11 +60,14 @@ test('会话里改了接口文件：下一次 run 用新内容，不重连；读
   assert.equal((await run()).exitCode, 0)
   assert.match(lastOverride(), /"timeout":1\b/)
 
-  /* 长度也变，免得文件系统时间戳粒度粗时看不出改过 */
-  writeFileSync(join(dir, 'tasks.json'), task(222))
+  /* import 与主文件各改一个字节，时间戳不变。 */
+  write('tasks.json', task(2))
   const second = await run()
-  assert.match(lastOverride(), /"timeout":222\b/)
+  assert.match(lastOverride(), /"timeout":2\b/)
   assert.deepEqual(second.warnings, [])
+  write('interface.json', main().replace('"name":"p"', '"name":"q"'))
+  assert.equal(currentSession(client).plan.loaded.name, 'q')
+  assert.equal(interfaceChanged(dir, currentSession(client).plan.loaded), false)
 
   writeFileSync(join(dir, 'tasks.json'), '{ "task": [')
   const half = await run()

@@ -63,18 +63,6 @@ const sessions = new WeakMap<DaemonClient, SavedSession>()
 const projectNotes = (p: Pick<ProjectPlan, 'loaded' | 'resource'>): string[] =>
   [...(p.resource?.notes ?? []), ...p.loaded.problems.map((x) => 'interface 告警：' + x.message)]
 
-export function currentSession(client: DaemonClient): SessionState | undefined {
-  const saved = sessions.get(client)
-  if (!saved) return undefined
-  const stats = client.stats()
-  if (stats.alive && stats.restarts === saved.generation) {
-    refreshPlan(saved)
-    return saved.state
-  }
-  sessions.delete(client)
-  return undefined
-}
-
 /**
  * 接口文件改过就重新解析。资源每次 run 都重新加载，计划却留在会话里：不刷新的话，改 pipeline 立刻
  * 生效、改任务和选项没反应，会被误判成改法不对。
@@ -109,6 +97,18 @@ function refreshPlan(saved: SavedSession): void {
     plan: { ...old, loaded, resource, error: broken ? '接口文件改动后无法使用：' + (loaded.problems[0]?.message ?? '内容为空') : undefined },
     notes: [...(saved.state.notes ?? []).filter((n) => !stale.includes(n)), ...resource.notes],
   }
+}
+
+export function currentSession(client: DaemonClient): SessionState | undefined {
+  const saved = sessions.get(client)
+  if (!saved) return undefined
+  const stats = client.stats()
+  if (stats.alive && stats.restarts === saved.generation) {
+    refreshPlan(saved)
+    return saved.state
+  }
+  sessions.delete(client)
+  return undefined
 }
 
 export function disconnectSession(client: DaemonClient) {

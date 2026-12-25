@@ -10,7 +10,8 @@
  * telemetry、resource.hash（v2.6.0 的一致性校验，未实现）。
  * 全过程不抛异常：问题进 problems[]，由调用方决定怎么呈现。
  */
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { parseJsonc } from './jsonc.js'
 
@@ -228,19 +229,28 @@ export function findInterfaceFile(dir: string): string | null {
   return null
 }
 
-/** 文件指纹：修改时间 + 大小；文件不在时是空串，之后补上也算改动。 */
-function fileStamp(file: string): string {
-  try {
-    const st = statSync(file)
-    return st.mtimeMs + ':' + st.size
-  } catch {
-    return ''
-  }
+/** 编辑器可能保留时间戳。对实际解析的文本取摘要，避免二次读取时文件已经改变。 */
+function digest(text: string): string {
+  return createHash('sha256').update(text).digest('hex')
+}
+
+function readStamped(file: string, stamp: LoadedInterface['stamp']): unknown {
+  const text = readFileSync(file, 'utf8')
+  const parsed = parseJsonc(text)
+  stamp[file] = digest(text)
+  return parsed
 }
 
 /** 载入之后，主文件或任一 import 文件是否改过；项目根后来多出一份更优先的主文件也算。 */
 export function interfaceChanged(dir: string, loaded: LoadedInterface): boolean {
-  return findInterfaceFile(dir) !== loaded.file || Object.entries(loaded.stamp).some(([file, stamp]) => fileStamp(file) !== stamp)
+  return findInterfaceFile(dir) !== loaded.file || Object.entries(loaded.stamp).some(([file, stamp]) => {
+    if (!stamp) return true
+    try {
+      return digest(readFileSync(file, 'utf8')) !== stamp
+    } catch {
+      return true
+    }
+  })
 }
 
 function str(v: unknown): string | undefined {
@@ -266,7 +276,7 @@ export function loadInterface(dir: string): LoadedInterface {
   const base: LoadedInterface = {
     file,
     dir: file ? dirname(file) : null,
-    stamp: file ? { [file]: fileStamp(file) } : {},
+    stamp: {},
     version: null,
     projectVersion: null,
     name: null,
@@ -286,7 +296,7 @@ export function loadInterface(dir: string): LoadedInterface {
 
   let raw: unknown
   try {
-    raw = parseJsonc(readFileSync(file, 'utf8'))
+    raw = readStamped(file, base.stamp)
   } catch (e) {
     /* 可能只是正被编辑器占着：不记指纹，下次再读一遍 */
     base.stamp[file] = ''
@@ -566,10 +576,9 @@ export function loadInterface(dir: string): LoadedInterface {
       continue
     }
     seen.add(childFile)
-    base.stamp[childFile] = fileStamp(childFile)
     let child: Record<string, unknown> | null = null
     try {
-      child = obj(parseJsonc(readFileSync(childFile, 'utf8')))
+      child = obj(readStamped(childFile, base.stamp))
     } catch (e) {
       base.stamp[childFile] = ''
       problems.push({ message: 'import 文件读取/解析失败：' + rel + '（' + String((e as Error).message) + '）' })
