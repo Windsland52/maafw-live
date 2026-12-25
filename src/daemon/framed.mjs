@@ -22,6 +22,7 @@ import { createRequire } from 'node:module'
 import { execFile, spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createHash, randomUUID } from 'node:crypto'
+import { finished } from 'node:stream/promises'
 import readline from 'node:readline'
 import zlib from 'node:zlib'
 import fs from 'node:fs'
@@ -1466,6 +1467,47 @@ function cleanupAgents() {
   return S.agentCleanup
 }
 
+let _agentLogSeq = 0
+
+function openAgentLog(ident) {
+  if (!S.runDir) return { logPath: null, logStream: null }
+  try {
+    const dir = path.join(S.runDir, 'runs')
+    fs.mkdirSync(dir, { recursive: true })
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    const seq = ++_agentLogSeq
+    const safeIdent = String(ident || 'agent').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)
+    const logPath = path.join(dir, `agent-${stamp}-${seq}-${safeIdent}.log`)
+    const logStream = fs.createWriteStream(logPath, { flags: 'a', encoding: 'utf8', mode: 0o600 })
+    logStream.on('error', () => { /* 日志写入失败不影响 agent 桥接 */ })
+    return { logPath, logStream }
+  } catch (e) {
+    return { logPath: null, logStream: null }
+  }
+}
+
+async function closeAgentLog(child, logStream) {
+  if (!logStream) return
+  const streams = [child?.stdout, child?.stderr].filter((s) => s && typeof s.once === 'function' && s.readableEnded !== true && s.destroyed !== true)
+  if (streams.length) {
+    await Promise.race([
+      Promise.all(streams.map((s) => new Promise((resolve) => {
+        s.once('end', resolve)
+        s.once('close', resolve)
+      }))),
+      new Promise((resolve) => setTimeout(resolve, 200)),
+    ])
+  }
+  /* shutdown 发送回执后会立即退出。end() 只停止接收写入，必须等已排队的数据写完。
+   * 磁盘错误或长时间不响应不能挡住 agent 的回收。 */
+  try {
+    logStream.end()
+    await finished(logStream, { cleanup: true, signal: AbortSignal.timeout(2000) })
+  } catch {
+    logStream.destroy()
+  }
+}
+
 async function closeAgent(c) {
   /* 先树杀、后 disconnect：顺序反过来 disconnect 会抢先让 uv.exe 退掉，子孙脱离
    * 父链后 taskkill /T 够不到（实测留两个 python 孤儿）。 */
@@ -1475,6 +1517,7 @@ async function closeAgent(c) {
   await c.connecting
   try { c.client.disconnect() } catch (e) { /* ignore */ }
   try { c.client.destroy() } catch (e) { /* ignore */ }
+  await closeAgentLog(c.child, c.logStream)
 }
 
 /**
@@ -1494,9 +1537,10 @@ async function setupAgents(res, decls, cwd, piEnv, sinks, maaMod, spawnFn) {
   /* 起一个登记一个：握手期间 shutdown / 宿主退出，或后面某个 agent 失败，都要能收掉已经起来的 */
   const bind = { clients: [], ready: false }
   S.agentBind = bind
+  const logs = []
   const fail = async (code, error) => {
     await cleanupAgents()
-    return { ok: false, code, error }
+    return { ok: false, code, error: error + (logs.length ? '（完整日志：' + logs.join('、') + '）' : ''), logs }
   }
   /* sink 注册是桥接的另一半：只 bind_resource 时 agent 侧 context.tasker.controller /
    * context.tasker 发出的 reverse request 会带空 controller_id / 找不到 tasker，
@@ -1530,7 +1574,15 @@ async function setupAgents(res, decls, cwd, piEnv, sinks, maaMod, spawnFn) {
     } catch (e) {
       return await fail('AGENT_CONNECT', 'agent 子进程启动失败：' + d.exec + '（' + String(e && e.message || e) + '）')
     }
-    const feed = (b) => { c.out = (c.out + String(b)).slice(-4000) }
+    const { logPath, logStream } = openAgentLog(c.ident)
+    if (logPath) logs.push(logPath)
+    c.logStream = logStream
+    const feed = (b) => {
+      c.out = (c.out + String(b)).slice(-4000)
+      if (logStream && !logStream.writableEnded && !logStream.destroyed) {
+        try { logStream.write(b) } catch (e) { /* ignore */ }
+      }
+    }
     c.child.stdout?.on('data', feed)
     c.child.stderr?.on('data', feed)
     /* 找不到可执行文件不会同步抛，而是异步发 error；没人听就是未捕获异常，整个 daemon 跟着退 */
@@ -1595,7 +1647,7 @@ async function setupAgents(res, decls, cwd, piEnv, sinks, maaMod, spawnFn) {
   let recos = null
   try { actions = clients[0].client.custom_action_list } catch (e) { /* ignore */ }
   try { recos = clients[0].client.custom_recognition_list } catch (e) { /* ignore */ }
-  return { ok: true, actions, recos, sinks: sinkReport }
+  return { ok: true, actions, recos, sinks: sinkReport, logs }
 }
 
 const sab = new Int32Array(new SharedArrayBuffer(4))
@@ -1745,7 +1797,8 @@ async function cmdRun(args) {
     const ag = await setupAgents(res, args.agents, String(args.agentCwd || process.cwd()), args.agentEnv,
       { resource: res, controller: S.ctrl, tasker })
     if (ag.ok) {
-      agentInfo = { ok: true, reused: false, actions: ag.actions, recognitions: ag.recos, sinks: ag.sinks }
+      agentInfo = { ok: true, reused: false, actions: ag.actions, recognitions: ag.recos, sinks: ag.sinks,
+        ...(ag.logs.length ? { logs: ag.logs } : {}) }
     } else {
       const failed = await agentFailed(ag.code, ag.error)
       if (failed) return failed

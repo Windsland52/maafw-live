@@ -11,6 +11,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { __test } from '../src/daemon/framed.mjs'
 
@@ -269,4 +272,49 @@ test('准备阶段 abort：已 adopt 的 Resource 不 destroy，仍收 agent', a
   assert.equal(S.agentBind, null)
   assert.equal(destroyed, false, '已 adopt 的 Resource 留给下一轮 adoptRunResource')
   await untilDead(pid)
+})
+
+test('agent 桥接：stdout/stderr 落盘到 <runDir>/runs/agent-*.log 并在回执 logs 中返回', async (t) => {
+  await reset()
+  const prevRunDir = S.runDir
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'maafw-live-agent-log-'))
+  S.runDir = tmpDir
+  let childRef = null
+  t.after(async () => {
+    await cleanupAgents()
+    S.runDir = prevRunDir
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+  const calls = []
+  const spawnWithRef = (exec, argv, opts) => {
+    childRef = fakeSpawnFactory(calls)(exec, argv, opts)
+    return childRef
+  }
+  const r = await setupAgents({ tag: 'res' }, [{ exec: 'python', args: ['agent/main.py'] }], 'cwd', null,
+    { resource: { tag: 'res' }, controller: { tag: 'c' }, tasker: { tag: 't' } },
+    fakeMaa(calls), spawnWithRef)
+
+  assert.equal(r.ok, true)
+  assert.ok(Array.isArray(r.logs) && r.logs.length === 1, '应返回 1 个日志路径')
+  const logPath = r.logs[0]
+  const runsDir = path.join(tmpDir, 'runs')
+  const rel = path.relative(runsDir, logPath)
+  assert.ok(rel && !rel.startsWith('..') && !path.isAbsolute(rel), '日志应落在 <runDir>/runs 下')
+
+  childRef.stdout.emit('data', Buffer.from('当前主线进度: 12-1\n', 'utf8'))
+  childRef.stderr.emit('data', Buffer.from('stderr line\n', 'utf8'))
+  const logStream = S.agentBind.clients[0].logStream
+  const block = Buffer.alloc(64 * 1024, 'A')
+  for (let i = 0; i < 32; i++) childRef.stdout.emit('data', block)
+  childRef.stdout.readableEnded = childRef.stderr.readableEnded = true
+  childRef.stdout.emit('end')
+  childRef.stderr.emit('end')
+  await cleanupAgents()
+  assert.equal(logStream.writableFinished, true, '清理返回时即可退出进程')
+  assert.equal(logStream.writableLength, 0)
+
+  const content = fs.readFileSync(logPath, 'utf8')
+  const prefix = '当前主线进度: 12-1\nstderr line\n'
+  assert.ok(content.startsWith(prefix))
+  assert.equal(content.length, prefix.length + 32 * block.length)
 })
