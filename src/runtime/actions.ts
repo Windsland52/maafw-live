@@ -42,6 +42,7 @@ export interface ManualConnect {
 
 export interface ConnectSession {
   ok: boolean
+  code?: string
   error?: string
   session?: Record<string, unknown> | null
   /** 本次连接重建了控制器、因而停掉了上一轮的帧流（需要看帧就重新 stream_start） */
@@ -74,7 +75,7 @@ export const deviceList = (c: DaemonClient, kind: 'all' | 'adb' | 'win32' = 'all
   c.call<DeviceLike[]>('device_list', { kind }, 40000)
 export const connect = (c: DaemonClient, args: Record<string, unknown>) =>
   c.call<ConnectSession>('connect', args, 40000)
-export const disconnect = (c: DaemonClient) => c.call<{ ok: boolean }>('disconnect', {}, 20000)
+export const disconnect = (c: DaemonClient) => c.call<{ ok: boolean; code?: string; error?: string }>('disconnect', {}, 20000)
 export const screencap = (c: DaemonClient, out?: string) =>
   c.call<Record<string, unknown>>('screencap', out ? { out } : {}, 30000)
 
@@ -315,6 +316,8 @@ export interface ProjectRunInput {
   optionFields?: Record<string, Record<string, string>>
   /** 用户 --override：对象=追加一层 / 数组=逐层追加（最高优先级），框架逐层继承 */
   override?: Record<string, unknown> | Record<string, unknown>[]
+  /** agent 连不上也照跑 */
+  allowNoAgent?: boolean
 }
 
 /** 装配结果：要么可直接交给 `act.run`，要么是一份可行动的错误（不抛异常）。 */
@@ -427,7 +430,8 @@ export function prepareProjectRun(input: ProjectRunInput): ProjectRunPrep {
       entry: resolvedEntry,
       override,
       /* agent 桥接：daemon spawn 子进程（identifier 追加为末参）并 bind/connect 到本次 Resource */
-      agents: agents.map((a) => ({ exec: a.exec, args: a.args })),
+      agents: agents.map((a) => ({ exec: a.exec, args: a.args, ...(a.identifier ? { identifier: a.identifier } : {}) })),
+      ...(input.allowNoAgent ? { allowNoAgent: true } : {}),
       agentCwd: loaded.dir ?? undefined,
       agentEnv,
     },

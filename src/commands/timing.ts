@@ -10,11 +10,10 @@
  */
 import { EXIT, fail, type Command, type CommandResult } from '../protocol.js'
 import { parseTaskTimeoutMs } from '../runtime/budget.js'
-import { computePipelineOverride, appendOverride } from '../interface/index.js'
-import { buildAgentEnv } from '../runtime/pi-env.js'
 import { parseOptionArgs } from '../option-args.js'
 import * as act from '../runtime/actions.js'
 import { withDaemon } from '../runtime/actions.js'
+import { runFailureHint } from '../runtime/run-verdict.js'
 import { describeSession, ensureSession } from '../runtime/session.js'
 import { CONNECT_OPTIONS, daemonFail, argPath, rejectOptions, sessionOptions } from './runtime.js'
 
@@ -120,7 +119,7 @@ export function aggregateTiming(samples: RunSample[]): TimingAggregate {
 export const timingCommand: Command = {
   name: 'timing',
   summary: '跑任务并反推 timing 建议：节点时长 → timeout，动作后稳定时间 → wait_freezes 兜底参考；--runs n 取 P50/P95 分布',
-  usage: 'maafw-live timing --entry <task> --project <dir> [--timeout <ms>] [--runs <n>] [--preset <name>] [--override <json>]\n' +
+  usage: 'maafw-live timing --entry <task> --project <dir> [--timeout <ms>] [--runs <n>] [--preset <name>] [--override <json>] [--allow-no-agent]\n' +
     '       自动开流（帧流与节点事件对齐是分析前提）；单次采样是下界，--runs 3-5 取分布再定稿',
   options: {
     ...CONNECT_OPTIONS,
@@ -133,6 +132,7 @@ export const timingCommand: Command = {
     /* 与 run 同一取值通道：timing 测的就是 run 那条路，option 进不去会让
      * "时长分布"测的是一个根本不该跑的配置（P1-#4）。 */
     option: { type: 'string', multiple: true },
+    'allow-no-agent': { type: 'boolean' },
   },
 
   async run(ctx): Promise<CommandResult> {
@@ -168,37 +168,21 @@ export const timingCommand: Command = {
       return await withDaemon(ctx, async (client) => {
         const s = await ensureSession(client, o)
         let args: Record<string, unknown>
+        let prepWarns: string[] = []
         if (o.project) {
-          const paths = s.plan?.resource?.paths ?? []
-          if (!paths.length) {
-            return fail('RESOURCE_NOT_FOUND', '项目里没有解析出资源路径：检查 interface.json 的 resource[] 声明', undefined, EXIT.FINDINGS)
-          }
-          const task = s.plan?.loaded.tasks.find((t) => t.name === entry || t.entry === entry)
-          const chain = computePipelineOverride({
-            loaded: s.plan!.loaded,
-            controllerName: s.plan?.controllerName ?? null,
-            resourceName: s.plan?.resource?.selected ?? null,
-            taskName: task?.name ?? null,
+          /* 装配与 run 同一份：timing 测的必须就是 run 会跑的那个配置 */
+          const prep = act.prepareProjectRun({
+            project: s.plan!,
+            entry,
             presetName: typeof ctx.values.preset === 'string' ? ctx.values.preset : null,
+            override,
+            allowNoAgent: ctx.values['allow-no-agent'] === true,
             ...(Object.keys(parsedOptions.cases).length ? { optionCases: parsedOptions.cases } : {}),
             ...(Object.keys(parsedOptions.fields).length ? { optionFields: parsedOptions.fields } : {}),
           })
-          /* 用户 --override 追加到链尾 = 最高优先级：**与 run 共用同一份追加实现**。
-           * 分层数组交给框架逐层继承；不在这里预合并（层间 type 边界会被摊平毁掉）。 */
-          appendOverride(chain.override, override)
-          args = {
-            resourceDirs: paths, entry: task?.entry ?? entry,
-            override: chain.override, timeoutMs,
-            agents: s.plan!.loaded.agents.map((a) => ({ exec: a.exec, args: a.args })),
-            agentCwd: s.plan!.loaded.dir ?? undefined,
-            /* agent 子进程的环境变量声明按"当前 controller/resource 选择"生成——
-             * 此前 timing 不带 env，agent 拿到的配置与 run 跑的不是同一套（P1-#4）。 */
-            agentEnv: buildAgentEnv({
-              loaded: s.plan!.loaded,
-              controllerName: s.plan?.controllerName ?? null,
-              resourceName: s.plan?.resource?.selected ?? null,
-            }),
-          }
+          if (!prep.ok) return fail(prep.code, prep.error, prep.hint, EXIT.FINDINGS)
+          args = { ...prep.args, timeoutMs }
+          prepWarns = prep.warns
         } else {
           args = { resourceDir, entry, override, timeoutMs }
         }
@@ -214,7 +198,7 @@ export const timingCommand: Command = {
             const r = await act.run(client, args, timeoutMs)
             const evs = client.events.events.slice(eventsBefore)
             if (r.ok === false || !r.record) {
-              return fail('TIMING_RUN', '任务没跑起来：' + String((r as { error?: string }).error ?? '?'), undefined, EXIT.FINDINGS)
+              return { ...fail('TIMING_RUN', '任务没跑起来：' + String(r.error ?? '?'), runFailureHint(r.code), EXIT.FINDINGS), data: r }
             }
             const rec = r.record as {
               ok: boolean
@@ -284,6 +268,7 @@ export const timingCommand: Command = {
             sampledEvents: samples.reduce((a, smp) => a + smp.events, 0),
           },
           warnings: [
+            ...prepWarns,
             ...(agg.failed ? [agg.failed + ' 个失败 run 未计入建议'] : []),
             ...samples.filter((smp) => !smp.ok).map((smp) => 'run #' + smp.index + ' 未成功——该样本已排除'),
             ...(unsettled.length ? [unsettled.length + ' 个节点未等画面稳定即进入下一节点：' + unsettled.map((n) => n.name).join(' , ')] : []),

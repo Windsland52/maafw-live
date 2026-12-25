@@ -13,6 +13,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { dispatchArgv } from '../lib/commands/dispatch.js'
+import { currentSession, ensureSession } from '../lib/runtime/session.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CLI = join(HERE, '..', 'bin', 'maafw-live.mjs')
@@ -45,6 +47,36 @@ function writeProject() {
   }, null, 2))
   return dir
 }
+
+test('任务忙时拒绝重连：保留 RUN_BUSY，任务结束后仍能按原项目运行', async (t) => {
+  const dir = writeProject()
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  let entry
+  const client = {
+    stats: () => ({ alive: true, restarts: 0 }),
+    events: { events: [] },
+    logTail: () => [],
+    async call(cmd, args) {
+      if (cmd === 'device_list') return [{ kind: 'adb', id: 'stub', name: 'Stub' }]
+      if (cmd === 'connect') return args.target === 'other'
+        ? { ok: false, code: 'RUN_BUSY', error: '任务执行中' }
+        : { ok: true, session: { kind: 'adb', target: 'stub' } }
+      if (cmd === 'run') {
+        entry = args.entry
+        return { ok: true, record: { ok: true, entry, status: 3000, nodes: [] } }
+      }
+      throw new Error(cmd)
+    },
+  }
+  const original = await ensureSession(client, { project: dir })
+  const ctx = { client, cwd: dir }
+  const rejected = await dispatchArgv(['connect', '--kind', 'adb', '--target', 'other'], ctx)
+  assert.equal(rejected.result.error.code, 'RUN_BUSY')
+  assert.equal(currentSession(client).plan, original.plan)
+  const run = await dispatchArgv(['run', '启动'], ctx)
+  assert.equal(run.result.exitCode, 0, JSON.stringify(run.result.error))
+  assert.equal(entry, 'StartUp')
+})
 
 test('repl run --project：线上覆盖链与 CLI run --project 同源', async (t) => {
   const dir = writeProject()
@@ -105,12 +137,12 @@ test('repl run --project：线上覆盖链与 CLI run --project 同源', async (
   assert.match(out, /已提交 StartUp（任务 启动）/, '提交行保留 task 名与入口名：' + out)
 })
 
-test('cli run --project：同一份装配链（REPL 对齐的参照系）', async (t) => {
+for (const cmd of ['run', 'timing']) test('cli ' + cmd + ' --project：同一份装配链（REPL 对齐的参照系）', async (t) => {
   const dir = writeProject()
   const tmp = mkdtempSync(join(tmpdir(), 'maafw-cli-run-io-'))
   const log = join(tmp, 'requests.jsonl')
   const child = spawn(process.execPath, [
-    CLI, 'run', '--entry', '启动', '--project', dir, '--preset', 'P1',
+    CLI, cmd, '--entry', '启动', '--project', dir, '--preset', 'P1',
     '--override', '{"Node":{"user":9}}', '--timeout', '1000',
   ], {
     env: {
@@ -160,7 +192,8 @@ test('cli run --project：同一份装配链（REPL 对齐的参照系）', asyn
   assert.equal(runReq.timeoutMs, 1000, '--timeout 要原样送达：' + JSON.stringify(runReq))
   assert.deepEqual(runReq.agents, [{ exec: 'python', args: ['agent/main.py'] }])
   assert.equal(resolve(runReq.agentCwd), resolve(dir))
-  assert.match(out, /override: taskOpt=b（task\.option，via preset）/, 'CLI 人读回执同样列出生效项：' + out)
+  assert.ok(Object.keys(runReq.agentEnv).length, 'PI_* 要随请求送达')
+  if (cmd === 'run') assert.match(out, /override: taskOpt=b（task\.option，via preset）/, 'CLI 人读回执同样列出生效项：' + out)
 })
 
 test('repl run --resource-dir：只换资源，仍解析 interface 任务名', async (t) => {

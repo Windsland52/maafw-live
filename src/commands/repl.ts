@@ -21,7 +21,7 @@ import { ocrModelName, suggestThreshold } from './reco.js'
 import { currentSession, disconnectSession, ensureSession, SessionError, type SessionOptions } from '../runtime/session.js'
 import { writeRunReceipt } from '../runtime/receipts.js'
 import { cancelHostRun, currentHostRunId, hostRunCancelled } from '../runtime/host-run.js'
-import { runTaskVerdict } from '../runtime/run-verdict.js'
+import { runFailureHint, runTaskVerdict, STILL_RUNNING_WARNING } from '../runtime/run-verdict.js'
 import {
   ensureSessionDir, pidAlive, lookupSession, sendToSession, sendToSessionExec, SessionServer, SessionIoError, SessionTimeoutError,
   sessionPipePath, sessionServeLogTail,
@@ -65,7 +65,7 @@ const HELP = [
   '  annotate [--out f.png] [--som-limit n] [--som-max-area-ratio r] [--from-kf kf:...]   SoM 候选与编号回画（回画优先全分辨率；库帧路径离线、diff 不可用）',
   '  events [n]                     最近 n 条帧流事件（默认 10）',
   '  logs [n]                       daemon 原生 stderr 尾部（默认 20）',
-  '  run <entry> [--timeout ms|0] [--preset name] [--override json] [--resource-dir d] [--watch]   （异步执行，不阻塞提示符；--watch 持续打节点转移；项目模式叠四级 override）',
+  '  run <entry> [--timeout ms|0] [--preset name] [--override json] [--resource-dir d] [--allow-no-agent] [--watch]   （异步执行，不阻塞提示符；--watch 持续打节点转移；项目模式叠四级 override）',
   '  stop                           停止运行中的任务',
   '  click <x> <y> [--expect-seq N | --expect-frame <hash>] | swipe <x1> <y1> <x2> <y2> [--duration ms] [--via "x,y;x,y"] | key <code> | text <string>',
   '       swipe --via 走 touch_down→逐点 touch_move→touch_up：**一条笔画画折线**（中途不抬手）',
@@ -667,7 +667,7 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
             }
             case 'run': {
               const entry = tokens[1]
-              if (!entry) { out('用法：run <entry> [--timeout ms|0] [--preset name] [--override json] [--resource-dir d] [--option k=v 可多次] [--watch]'); break }
+              if (!entry) { out('用法：run <entry> [--timeout ms|0] [--preset name] [--override json] [--resource-dir d] [--option k=v 可多次] [--allow-no-agent] [--watch]'); break }
               const wantWatch = tokens.includes('--watch')
               const rawTimeout = readFlag(tokens, '--timeout')
               const timeout = parseTaskTimeoutMs(rawTimeout, 30000)
@@ -717,6 +717,7 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
                   entry,
                   presetName: presetRaw ?? null,
                   override,
+                  allowNoAgent: tokens.includes('--allow-no-agent'),
                   ...(optCases ? { optionCases: optCases } : {}),
                   ...(optFields ? { optionFields: optFields } : {}),
                 })
@@ -772,16 +773,22 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
                    * 首词口径）→ 非 ok 节点点名 → 全量回执落盘给路径。落盘失败不吞结论，退化为完整 JSON。 */
                   const rec = (r as {
                     record?: {
-                      ok?: boolean, stopped?: boolean, stopReason?: string | null,
+                      ok?: boolean, stopped?: boolean, stopReason?: string | null, stillRunning?: boolean,
                       timeoutMs?: number, durationMs?: number,
                       agent?: { ok?: boolean },
                       nodes?: Array<{ name?: unknown, status?: unknown, ms?: unknown, seq?: unknown }>,
                     }
                   }).record
+                  /* 没有 record = 任务根本没提交（如 agent 没连上）：原因只在 error 里 */
+                  if (!rec) {
+                    const { code, error } = r as { code?: unknown, error?: unknown }
+                    const hint = runFailureHint(code)
+                    out('run 未执行：' + String(error ?? 'run 未返回记录') + (hint ? '\n  hint: ' + hint : ''))
+                    return
+                  }
                   /* 与一次性 CLI 同一份三态判据：超时截断只认 stopReason === 'timeout'。 */
                   const v = runTaskVerdict(rec)
-                  const verdict = !rec ? '未知'
-                    : v.kind === 'ok' ? 'ok'
+                  const verdict = v.kind === 'ok' ? 'ok'
                       : v.kind === 'timeout' ? '超时截断（非成功，也非失败）'
                         : v.kind === 'stopped' ? '被停止（未成功）'
                           : 'FAIL'
@@ -795,6 +802,7 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
                   for (const n of notOk) {
                     out('  [' + String(n.status) + '] ' + String(n.name) + '  ' + String(n.ms) + 'ms  #' + String(n.seq ?? '?'))
                   }
+                  if (rec.stillRunning) out('  警告：' + STILL_RUNNING_WARNING)
                   /* 落盘走共享助手（目录可用 MAAFW_LIVE_RUNS_DIR 覆盖，单测不写真实 home）；
                    * 失败不吞结论，退化为完整 JSON。 */
                   const receipt = writeRunReceipt(r, resolvedEntry)
