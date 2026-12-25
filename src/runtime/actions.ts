@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { rmSync } from 'node:fs'
 import {
-  computePipelineOverride, loadInterface, appendOverride, planController, resolveResourcePaths,
+  computePipelineOverride, invalidOptionValue, loadInterface, appendOverride, planController, resolveResourcePaths,
   type ControllerPlan, type DeviceLike, type LoadedInterface,
 } from '../interface/index.js'
 import { spawnDaemon, type DaemonClient, type SpawnOptions } from '../client/daemon.js'
@@ -363,6 +363,9 @@ export function prepareProjectRun(input: ProjectRunInput): ProjectRunPrep {
       warns,
     }
   }
+
+  const badOption = invalidOptionValue(loaded, input)
+  if (badOption) return { ok: false, code: 'OPTION_INVALID', error: badOption, hint: '任务没有开跑；名称区分大小写', warns }
 
   const task = loaded.tasks.find((t) => t.name === entry || t.entry === entry)
   const resolvedEntry = task?.entry ?? entry
