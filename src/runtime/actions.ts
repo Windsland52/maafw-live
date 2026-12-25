@@ -42,6 +42,7 @@ export interface ManualConnect {
 
 export interface ConnectSession {
   ok: boolean
+  code?: string
   error?: string
   session?: Record<string, unknown> | null
   /** 本次连接重建了控制器、因而停掉了上一轮的帧流（需要看帧就重新 stream_start） */

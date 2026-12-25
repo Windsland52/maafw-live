@@ -13,6 +13,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { dispatchArgv } from '../lib/commands/dispatch.js'
+import { currentSession, ensureSession } from '../lib/runtime/session.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const CLI = join(HERE, '..', 'bin', 'maafw-live.mjs')
@@ -45,6 +47,36 @@ function writeProject() {
   }, null, 2))
   return dir
 }
+
+test('任务忙时拒绝重连：保留 RUN_BUSY，任务结束后仍能按原项目运行', async (t) => {
+  const dir = writeProject()
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  let entry
+  const client = {
+    stats: () => ({ alive: true, restarts: 0 }),
+    events: { events: [] },
+    logTail: () => [],
+    async call(cmd, args) {
+      if (cmd === 'device_list') return [{ kind: 'adb', id: 'stub', name: 'Stub' }]
+      if (cmd === 'connect') return args.target === 'other'
+        ? { ok: false, code: 'RUN_BUSY', error: '任务执行中' }
+        : { ok: true, session: { kind: 'adb', target: 'stub' } }
+      if (cmd === 'run') {
+        entry = args.entry
+        return { ok: true, record: { ok: true, entry, status: 3000, nodes: [] } }
+      }
+      throw new Error(cmd)
+    },
+  }
+  const original = await ensureSession(client, { project: dir })
+  const ctx = { client, cwd: dir }
+  const rejected = await dispatchArgv(['connect', '--kind', 'adb', '--target', 'other'], ctx)
+  assert.equal(rejected.result.error.code, 'RUN_BUSY')
+  assert.equal(currentSession(client).plan, original.plan)
+  const run = await dispatchArgv(['run', '启动'], ctx)
+  assert.equal(run.result.exitCode, 0, JSON.stringify(run.result.error))
+  assert.equal(entry, 'StartUp')
+})
 
 test('repl run --project：线上覆盖链与 CLI run --project 同源', async (t) => {
   const dir = writeProject()

@@ -70,8 +70,14 @@ export async function disconnectSession(client: DaemonClient): ReturnType<typeof
 
 async function reconnect(client: DaemonClient, args: Record<string, unknown>, plan?: ProjectPlan, notes?: string[]): Promise<SessionState> {
   // 在真正重建控制器时失效。规划失败并未触碰原控制器。
+  const previous = sessions.get(client)
   sessions.delete(client)
   const conn = await connect(client, args)
+  if (conn.ok === false && conn.code === 'RUN_BUSY') {
+    // daemon 在重建前就拒绝了请求。保留原来的 generation，让重启后的会话仍会失效。
+    if (previous && !sessions.has(client)) sessions.set(client, previous)
+    throw new SessionError(conn.error ?? '任务运行中，无法重新连接', conn.code)
+  }
   if (conn.ok === false) throw new SessionError(conn.error ?? '连接失败', 'CONNECT_FAILED')
   const state: SessionState = {
     connected: true, session: conn.session ?? null,
