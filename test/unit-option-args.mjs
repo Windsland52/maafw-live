@@ -23,6 +23,7 @@ test('<键>=<值>：单值走 cases；同键多次给后者覆盖', () => {
 test('checkbox：逗号分隔成数组，逐项去空白；空段丢弃', () => {
   assert.deepEqual(parseOptionArgs(['names=自动战斗, 自动拾取']).cases, { names: ['自动战斗', '自动拾取'] })
   assert.deepEqual(parseOptionArgs(['names=a,,b,']).cases, { names: ['a', 'b'] })
+  assert.deepEqual(parseOptionArgs(['names=']).cases, { names: [] }, '留空 = 一个都不选')
 })
 
 test('<键>.<字段>=<值>：走 fields，同键多字段累积', () => {

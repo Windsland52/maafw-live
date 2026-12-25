@@ -30,4 +30,4 @@ export {
   type PlanOverrides,
   type ResourcePlan,
 } from './plan.js'
-export { computePipelineOverride, appendOverride, type OverrideInput, type OverrideResult } from './override.js'
+export { computePipelineOverride, invalidOptionValue, appendOverride, type OverrideInput, type OverrideResult } from './override.js'
