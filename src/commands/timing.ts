@@ -15,7 +15,7 @@ import * as act from '../runtime/actions.js'
 import { withDaemon } from '../runtime/actions.js'
 import { runFailureHint } from '../runtime/run-verdict.js'
 import { describeSession, ensureSession } from '../runtime/session.js'
-import { CONNECT_OPTIONS, daemonFail, argPath, sessionOptions } from './runtime.js'
+import { CONNECT_OPTIONS, daemonFail, argPath, rejectOptions, sessionOptions } from './runtime.js'
 
 interface TimedNode {
   name: string
@@ -156,11 +156,13 @@ export const timingCommand: Command = {
       }
     }
 
-    /* --option 与 run 同一取值通道（CLI > preset > default_case 由 computePipelineOverride 判） */
+    /* --option 与 run 同一取值通道（优先级由 computePipelineOverride 判） */
     const parsedOptions = parseOptionArgs(ctx.values.option)
     if (parsedOptions.error) {
       return fail('BAD_ARGUMENTS', parsedOptions.error, '例：--option taskOpt=b  --option 章节数.章节号=4', EXIT.USAGE)
     }
+    const rejected = rejectOptions(o.project, parsedOptions)
+    if (rejected) return rejected
 
     try {
       return await withDaemon(ctx, async (client) => {
