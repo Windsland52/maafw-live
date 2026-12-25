@@ -2114,9 +2114,12 @@ async function cmdRecoTest(args) {
       const fr = findFrame(args.seq)
       if (!fr) return { ok: false, error: '缓冲无可用帧（seq=' + args.seq + '）' }
       imagePng = pngEncodeRGB(fr.rgb, fr.w, fr.h)
-      meta = { seq: fr.seq, t: fr.t, w: fr.w, h: fr.h, ctrlW: fr.fw, ctrlH: fr.fh, source: 'l1-ring', degraded: true }
-      warn = 'seq=' + fr.seq + ' 的原图已淘汰，本次在 ' + fr.w + 'x' + fr.h + ' 小图上识别（原图 ' + fr.fw + 'x' + fr.fh +
-        '）：模板与 roi 都对不上比例，未命中不说明问题。重新截一帧再测，或先 kf promote 留存'
+      const degraded = fr.w !== fr.fw || fr.h !== fr.fh
+      meta = { seq: fr.seq, t: fr.t, w: fr.w, h: fr.h, ctrlW: fr.fw, ctrlH: fr.fh, source: 'l1-ring', degraded }
+      if (degraded) {
+        warn = 'seq=' + fr.seq + ' 的原图已淘汰，本次在 ' + fr.w + 'x' + fr.h + ' 小图上识别（原图 ' + fr.fw + 'x' + fr.fh +
+          '）：模板与 roi 都对不上比例，未命中不说明问题。重新截一帧再测，或先 kf promote 留存'
+      }
     }
   }
   /* --node：整节点 JSON 原样透传给子进程（V1 扁平 / V2 嵌套由框架解析，daemon 不转换） */

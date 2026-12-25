@@ -31,5 +31,5 @@ export function roiOutOfBounds(roi: number[] | undefined, w: unknown, h: unknown
   return 'roi 越出图像：roi=' + roi.join(',') + where
     + ' 超出图像尺寸 ' + iw + 'x' + ih
     + ' —— 这是**参数用错空间**（roi 按图像像素给；负值多半是换算时先减了偏移），不是识别未命中；'
-    + '回执带 degraded 时用的是缩小图，控制器坐标要先换算'
+    + 'degraded 为 true 时用的是缩小图，控制器坐标要先换算'
 }

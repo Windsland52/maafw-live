@@ -222,6 +222,15 @@ test('reco 按 seq 用原图识别；原图淘汰后退小图并明说', async (
     const small = await handlers.reco_test(args)
     assert.deepEqual([small.meta.w, small.meta.source, small.meta.degraded], [480, 'l1-ring', true])
     assert.match(small.warn, /原图已淘汰/)
+
+    /* 同一张图，环形缓冲保留原尺寸时仍是控制器坐标。 */
+    S.streamScale = w
+    const fullSize = captureRgb(rgb, w, h)
+    S.l0.roll = []
+    S.l0.anchor = []
+    const ring = await handlers.reco_test({ ...args, seq: fullSize.seq })
+    assert.deepEqual([ring.meta.source, ring.meta.degraded, ring.warn], ['l1-ring', false, undefined])
+    assert.deepEqual(ring.results[0].detail.box, [600, 300, 60, 40])
 })
 
 test('crop 缺省：最新帧原图被字节预算淘汰时报错，不拿更早的锚点顶替', async (t) => {

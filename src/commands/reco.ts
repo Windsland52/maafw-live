@@ -350,7 +350,7 @@ export const recoCommand: Command = {
         if (oob) {
           return {
             ...fail('ROI_OUT_OF_BOUNDS', oob,
-              'roi 按所用图的尺寸给：--image 与原图还在的缓冲帧都是控制器分辨率；回执带 degraded 时才是缩小图',
+              'roi 按所用图的尺寸给：--image 按图片尺寸，缓冲帧按控制器分辨率；degraded 为 true 时才是缩小图',
               EXIT.FINDINGS),
             data: { meta }, warnings,
           }
@@ -432,7 +432,7 @@ export const recoCommand: Command = {
            * 判据必须先看有没有命中：OCR 命中时也没有数值分，旧判据会把命中标成"无置信度"。 */
           human.push('  识别未返回任何置信度（' + results.length + ' 例）：这与"分数低的未命中"不同。'
             + '先看 **roi 是否越出所用图的尺寸**（越界会先被上面的校验拦下；没拦下说明尺寸判不动）——'
-            + '回执带 degraded 时用的是缩小图，控制器坐标的 roi 与模板都对不上。再看模板/资源当时是否读得到'
+            + 'degraded 为 true 时用的是缩小图，控制器坐标的 roi 与模板都对不上。再看模板/资源当时是否读得到'
             + '（资源包未加载、模板文件缺失或不可读、临时文件正被杀软扫描）。'
             + '先核对 --resource-dir 与模板是否存在，再重跑一次看是否复现；别当成"画面不匹配"去调阈值')
         }
