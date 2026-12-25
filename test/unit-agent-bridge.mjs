@@ -225,11 +225,17 @@ test('agent 桥接：stdout/stderr 落盘到 <runDir>/runs/agent-*.log 并在回
   childRef.stdout.emit('data', Buffer.from('当前主线进度: 12-1\n', 'utf8'))
   childRef.stderr.emit('data', Buffer.from('stderr line\n', 'utf8'))
   const logStream = S.agentBind.clients[0].logStream
-  const flushed = new Promise((resolve) => logStream.once('finish', resolve))
+  const block = Buffer.alloc(64 * 1024, 'A')
+  for (let i = 0; i < 32; i++) childRef.stdout.emit('data', block)
+  childRef.stdout.readableEnded = childRef.stderr.readableEnded = true
+  childRef.stdout.emit('end')
+  childRef.stderr.emit('end')
   await cleanupAgents()
-  await flushed
+  assert.equal(logStream.writableFinished, true, '清理返回时即可退出进程')
+  assert.equal(logStream.writableLength, 0)
 
   const content = fs.readFileSync(logPath, 'utf8')
-  assert.ok(content.includes('当前主线进度: 12-1'), '应包含 stdout 内容')
-  assert.ok(content.includes('stderr line'), '应包含 stderr 内容')
+  const prefix = '当前主线进度: 12-1\nstderr line\n'
+  assert.ok(content.startsWith(prefix))
+  assert.equal(content.length, prefix.length + 32 * block.length)
 })

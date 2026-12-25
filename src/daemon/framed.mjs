@@ -22,6 +22,7 @@ import { createRequire } from 'node:module'
 import { execFile, spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createHash, randomUUID } from 'node:crypto'
+import { finished } from 'node:stream/promises'
 import readline from 'node:readline'
 import zlib from 'node:zlib'
 import fs from 'node:fs'
@@ -1396,7 +1397,14 @@ async function closeAgentLog(child, logStream) {
       new Promise((resolve) => setTimeout(resolve, 200)),
     ])
   }
-  try { logStream.end() } catch (e) { /* ignore */ }
+  /* shutdown 发送回执后会立即退出。end() 只停止接收写入，必须等已排队的数据写完。
+   * 磁盘错误或长时间不响应不能挡住 agent 的回收。 */
+  try {
+    logStream.end()
+    await finished(logStream, { cleanup: true, signal: AbortSignal.timeout(2000) })
+  } catch {
+    logStream.destroy()
+  }
 }
 
 async function cleanupAgents() {
@@ -1482,7 +1490,7 @@ async function setupAgents(res, decls, cwd, piEnv, sinks, maaMod, spawnFn) {
     let out = ''
     const feed = (b) => {
       out = (out + String(b)).slice(-4000)
-      if (logStream) {
+      if (logStream && !logStream.writableEnded && !logStream.destroyed) {
         try { logStream.write(b) } catch (e) { /* ignore */ }
       }
     }
