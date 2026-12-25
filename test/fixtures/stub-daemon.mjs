@@ -28,6 +28,11 @@ rl.on('line', (line) => {
   if (!m || typeof m.cmd !== 'string') return
   if (m.cmd === 'shutdown') process.exit(0)
   send({ kind: 'reply', id: m.id, ok: true, data: m.cmd === 'init' ? INIT : {} })
+  /* MuMu 滑动时打的坐标流水：一大块一起到，夹着一条真正的日志 */
+  if (m.cmd === 'init') {
+    process.stderr.write('  x: 400, y: 825, width: 2560, height: 1440, rotation: 90.000000, product_major: 0\n' +
+      'after convert, x_point: 615, y_point: 400\n\n[ERR] 真正的日志\n')
+  }
   /* 真 daemon 在控制器被销毁（connect 重建 / disconnect）时就是先回执、再推这条 */
   if (m.cmd === 'init') send({ kind: 'stream_stopped', reason: '控制器已销毁（桩 daemon）' })
 })

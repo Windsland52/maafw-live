@@ -18,7 +18,9 @@
  * 3. **input / hotkey 的模板替换**：`option.<键>.pipeline_override` 是**整个 option 一份**
  *    的模板，里面有 `{字段名}` 占位——注意它与 `cases[].pipeline_override` 是协议里两处不同字段。
  *
- * 取值优先级（**协议未规定**，本工具自定）：CLI `--option` > preset > `default_case`。
+ * 取值优先级（**协议未规定**，本工具自定）：CLI `--option` > preset > `default_case` > 首个 case
+ * （select / switch；checkbox 缺省为一个都不选）。首项兜底是图形客户端的通行做法：跳过它，
+ * 跑的就是资源原值，与用户在界面上看到的默认状态可能正好相反。
  * preset 是把 GUI 用户选择搬进来的通道；CLI 表示"这一跑就按这个"，所以压过 preset。
  * input 字段还有第三档来源：`inputs[].default`（协议把它定义成默认值，本工具在无人输入时拿它替换）。
  */
@@ -97,7 +99,7 @@ export type ResolvedOptionValue =
  * 解析一个 option 的当前取值（**唯一一份实现**）：pipeline_override 合成与 pretask 的末位 JSON
  * 都走这里，两边各写一套迟早会在"preset 的 input 值是对象还是字符串"上分叉。
  *
- * 优先级（协议未规定，本地约定）：CLI > preset > 声明里的初始值（`default_case` / `inputs[].default`）。
+ * 优先级（协议未规定，本地约定）：CLI > preset > 声明里的初始值（`default_case` / `inputs[].default`）> 首个 case（checkbox 为空选）。
  */
 export function resolveOptionValue(o: InterfaceOption, ctx: OptionValueCtx): ResolvedOptionValue | null {
   if (o.type === 'input' || o.type === 'hotkey') {
@@ -133,6 +135,42 @@ export function resolveOptionValue(o: InterfaceOption, ctx: OptionValueCtx): Res
       cases: Array.isArray(o.defaultCase) ? o.defaultCase.map(String) : [String(o.defaultCase)],
       via: 'default',
     }
+  }
+  if (o.type === 'checkbox') return { kind: 'cases', cases: [], via: 'default' }
+  if (o.cases.length) return { kind: 'cases', cases: [o.cases[0].name], via: 'first-case' }
+  return null
+}
+
+/**
+ * `--option` 的选项名、字段名或取值与声明对不上时返回原因，否则 null。
+ *
+ * 必须拒绝而不是告警后照跑：`交付订单=no`（正确写法是 `No`）被跳过后用的是资源原值，
+ * 也就是**会去交付**——与用户要的正好相反。hotkey 的键名要有控制器类型才能判，仍在合成时告警。
+ */
+export function invalidOptionValue(loaded: LoadedInterface, ctx: Pick<OptionValueCtx, 'optionCases' | 'optionFields'>): string | null {
+  const cases = ctx.optionCases ?? {}
+  const fields = ctx.optionFields ?? {}
+  for (const name of [...Object.keys(cases), ...Object.keys(fields)]) {
+    const o = Object.hasOwn(loaded.options, name) ? loaded.options[name] : undefined
+    if (!o) return '--option 的选项 ' + name + ' 没有在 interface 里定义'
+    const declared = [...(o.inputs ?? []), ...(o.hotkeys ?? [])].map((f) => f.name)
+    const byField = o.type === 'input' || o.type === 'hotkey'
+    if (byField ? name in cases : name in fields) {
+      return '--option ' + name + ' 是 ' + o.type + '，要写成 ' + name +
+        (byField ? '.<字段>=<值>（字段：' + declared.join(' / ') : '=<取值>（可选：' + o.cases.map((c) => c.name).join(' / ')) + '）'
+    }
+    if (byField) {
+      for (const [key, raw] of Object.entries(fields[name])) {
+        if (!declared.includes(key)) return '--option ' + name + ' 没有字段 ' + key + '（可选：' + declared.join(' / ') + '）'
+        const type = o.inputs?.find((f) => f.name === key)?.pipelineType
+        if (convert(raw, type) === undefined) return '--option ' + name + '.' + key + ' 的值不是 ' + type
+      }
+      continue
+    }
+    const given = [cases[name]].flat()
+    const bad = given.filter((v) => !o.cases.some((c) => c.name === v))
+    if (bad.length) return '--option ' + name + ' 没有取值 ' + bad.join(' / ') + '（可选：' + o.cases.map((c) => c.name).join(' / ') + '）'
+    if (o.type !== 'checkbox' && given.length !== 1) return '--option ' + name + ' 是 ' + o.type + '，只能给一个取值'
   }
   return null
 }
@@ -279,7 +317,7 @@ export function computePipelineOverride(input: OverrideInput): OverrideResult {
 
     const v = resolveOptionValue(o, valueCtx)
     if (!v || v.kind !== 'cases') {
-      warns.push('option ' + name + '（' + level + '）无 preset/default_case 取值，跳过其 pipeline_override')
+      warns.push('option ' + name + '（' + level + '）没有声明任何 case，跳过其 pipeline_override')
       return
     }
     /* checkbox 的 min_count / max_count（v2.10.1）：取值数量违反约束只警告不阻断——
@@ -294,14 +332,15 @@ export function computePipelineOverride(input: OverrideInput): OverrideResult {
       }
     }
     for (const cname of v.cases) {
-      const c = o.cases.find((x: OptionCase) => x.name === cname)
-      if (!c) {
-        warns.push('option ' + name + ' 的取值 ' + cname + ' 不是已声明的 case，已跳过')
-        continue
+      if (!o.cases.some((x) => x.name === cname)) {
+        warns.push('option ' + name + ' 的取值 ' + cname + ' 不是已声明的 case，已跳过（可选：' + o.cases.map((x) => x.name).join(' / ') + '）')
       }
+    }
+    /* 协议：checkbox 按 cases[] 的声明顺序合并，与勾选先后无关 */
+    for (const c of o.cases.filter((x: OptionCase) => v.cases.includes(x.name))) {
       if (c.pipelineOverride && Object.keys(c.pipelineOverride).length) {
         layers.push(c.pipelineOverride)
-        applied.push(name + '=' + cname + '（' + level + '，via ' + v.via + '）')
+        applied.push(name + '=' + c.name + '（' + level + '，via ' + v.via + '）')
       }
       /* 嵌套子 option：父 case 生效后按声明顺序合并（更具体，晚于父级） */
       for (const child of c.option ?? []) mergeOption(child, level + ' > ' + name, [...chain, name])
