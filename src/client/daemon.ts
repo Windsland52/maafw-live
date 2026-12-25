@@ -111,6 +111,8 @@ export interface SpawnOptions {
 }
 
 const CAP = { frames: 2000, events: 2000, logs: 400 }
+/** MuMu 自带的截图与触控库每个触点都打一组坐标，一次滑动上百行，会把失败原因挤出日志尾部 */
+const TOUCH_NOISE = /^\s*(x: -?\d+, y: -?\d+, width: \d+|after convert, x_point: )/
 const DEFAULT_TIMEOUT = 30000
 
 /** daemon 预览 / 临时产物目录：`MAAFW_LIVE_RUN_DIR` 覆盖默认 `~/.maafw-live`（测试与验收必须覆盖）。 */
@@ -160,6 +162,8 @@ export function spawnDaemon(options: SpawnOptions = {}): DaemonClient {
     }
   }
 
+  const log = (line: string): void => { if (line.trim() && !TOUCH_NOISE.test(line)) push(events.logs, line, CAP.logs) }
+
   const wire = (c: ChildProcess): void => {
     const rl = readline.createInterface({ input: c.stdout!, crlfDelay: Infinity })
     rl.on('line', (line: string) => {
@@ -168,7 +172,7 @@ export function spawnDaemon(options: SpawnOptions = {}): DaemonClient {
         m = JSON.parse(line) as Record<string, unknown>
       } catch {
         /* 非 JSON 行 = maa 原生日志 */
-        push(events.logs, line, CAP.logs)
+        log(line)
         return
       }
       const kind = String(m.kind ?? '')
@@ -201,7 +205,7 @@ export function spawnDaemon(options: SpawnOptions = {}): DaemonClient {
         emit('stream_stopped', m.reason)
       }
     })
-    c.stderr?.on('data', (d: Buffer) => push(events.logs, String(d), CAP.logs))
+    if (c.stderr) readline.createInterface({ input: c.stderr, crlfDelay: Infinity }).on('line', log)
     c.on('error', (e: Error) => push(events.errors, 'child error: ' + e.message, CAP.logs))
     c.on('exit', (code: number | null) => {
       exited = true

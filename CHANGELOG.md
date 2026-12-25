@@ -33,6 +33,9 @@ maafw-live 的重要更改记录。格式参考 [Keep a Changelog](https://keepa
   reco 先定本层调用等待再扣 20s 准备/收尾（父层剩余 100s、30 例 → 等待 100s / 子预算 80s）；调用等待短于 20s
   （含显式较短超时）时子预算为 0，拒绝启动子进程。启动子进程时再扣已耗时且不设 1s 地板。准备阶段 stop 发生在 `setupAgents` 之后时先收 agent 子进程，再销毁尚未 adopt 的 Resource。
   离线关键帧读侧（`kf resolve` / `crop --from-kf` 等）的缺省库根跟随 `MAAFW_LIVE_RUN_DIR`，与 daemon 写入侧同一 `frames/`。
+- **select / switch 没有取值也没有 `default_case` 时取第一个 case**，checkbox 按空选，与图形客户端一致。此前整层跳过、落回
+  资源原值，行为可能与默认相反。`run` / `timing` 的 `--option` 写错选项名、字段名或取值时，在 pretask 与连接之前退 2
+  （`OPTION_INVALID`，列出可选项）。checkbox 多选按声明顺序合并（协议要求），此前按勾选先后，结果会随顺序变。input 的空字符串默认值不再被当成没有默认值而连累整条模板。
 - **调用预算与超时语义**：任务时限与调用等待时限分开命名——`run --timeout` 原值只决定 daemon 何时
   `post_stop`（`0` = 不自动停）；客户端等待按任务时限 + 准备 / 收尾余量计算，`run --timeout 0` 的
   24h 是**等待上限**，不是任务停止时间。`run --session` 转发不再被固定 600s 提前截断，首次启动 /
@@ -52,6 +55,7 @@ maafw-live 的重要更改记录。格式参考 [Keep a Changelog](https://keepa
 
 - `click --expect-seq` 比较同一连接的历史原图和动作前新截图。截图失败、原图缺失或画面变化时拒绝点击。
   交互式 `click` 与 CLI 共用参数校验。控制器执行失败时返回 `INPUT_FAILED` 和失败步骤。
+- 失败时附的原生日志不再被 MuMu 的触点坐标占满（一次滑动上百行）；`logs <n>` 按行数取，此前按输出块取。
 - 关键帧按捕获时的连接归档。重复升格时校验磁盘文件的 SHA-256。不同 daemon 的动作截图使用独立文件名。
 - 命名会话中的 `run` 复用当前项目。转发命令支持调用方的 `--cwd`。任务异常时关闭日志跟随。
   `repl --cmd "connect adb <地址>"` 将指定地址传递给控制器。
