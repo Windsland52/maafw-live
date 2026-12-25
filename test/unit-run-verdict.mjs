@@ -132,6 +132,7 @@ const rec = (fields) => ({ run: { record: { entry: 'X', nodes: [], startSeq: 1, 
 
 test('runTaskVerdict：stopReason 优先于 duration≥timeout', () => {
     assert.equal(runTaskVerdict({ ok: false, stopped: true, stopReason: 'run_stop', timeoutMs: 500, durationMs: 1105, status: null }).kind, 'stopped')
+    assert.equal(runTaskVerdict({ ok: false, stopped: true, stopReason: 'cancelled', timeoutMs: 500, durationMs: 1105, status: 6000 }).kind, 'stopped')
     assert.equal(runTaskVerdict({ ok: false, stopped: true, stopReason: 'timeout', timeoutMs: 500, durationMs: 500, status: 0 }).kind, 'timeout')
     assert.equal(runTaskVerdict({ ok: false, stopped: true, timeoutMs: 500, durationMs: 1105, status: null }).kind, 'stopped',
         '旧回执：任务没启动时不得因 duration≥timeout 说超时')
@@ -220,6 +221,27 @@ test('一次性 CLI run：同一份三态判据，且截断不给开绿灯（退
     )
     assert.match(out, /超时截断/, 'CLI 也要给出结论词：' + out)
     assert.notEqual(code, 0, '截断是任务级失败，退出码不得为 0（实际 ' + code + '）')
+})
+
+test('动作还没停下：CLI 与 REPL 都提示仍可能在操作设备', async () => {
+    const reply = rec({ ok: false, status: 0, stopped: true, stopReason: 'timeout', stillRunning: true, timeoutMs: 500, durationMs: 10500 })
+    const cli = await runCli(['run', '--entry', 'X', '--resource-dir', 'C:/x', '--kind', 'adb', '--target', 'stub'], reply)
+    assert.match(cli.out, /仍可能在操作设备/)
+    assert.match((await runRepl(['run X --resource-dir C:/x', 'quit'], reply)).out, /仍可能在操作设备/)
+})
+
+test('agent 连不上：原因与 --allow-no-agent 建议各只说一遍，run / timing / REPL 都给', async () => {
+    const reply = { run: { ok: false, code: 'AGENT_CONNECT', error: 'agent 原因甲。任务未提交' } }
+    const target = ['--entry', 'X', '--resource-dir', 'C:/x', '--kind', 'adb', '--target', 'stub']
+    const outs = [
+        (await runCli(['run', ...target], reply)).out,
+        (await runCli(['timing', ...target], reply)).out,
+        (await runRepl(['run X --resource-dir C:/x', 'quit'], reply)).out,
+    ]
+    for (const out of outs) {
+        assert.equal(out.split('原因甲').length - 1, 1, out)
+        assert.equal(out.split('--allow-no-agent').length - 1, 1, out)
+    }
 })
 
 test('daemon 回执自带 timeoutMs（结论词的证据来源）', async () => {
