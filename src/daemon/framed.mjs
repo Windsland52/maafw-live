@@ -243,6 +243,9 @@ const S = {
   fullW: 0, fullH: 0,                  // 控制器分辨率（默认短边 720p，pipeline roi/模板同空间）
   previewPath: null,                   // 面板实时预览帧落盘路径（host 传 runDir 初始化）
   stream: false, streamTimer: null,
+  streamGen: 0,                        // 帧流代次：停流即 +1，还在等截图的旧循环与 wait 据此退出
+  streamFails: 0, streamError: null,   // 连续截图失败次数与最近一次原因
+  waiters: new Set(),                  // 各次 wait 只统计自己开始后的连续失败
   streamFps: 8, streamScale: 480, maxFrames: 120,
   /* 变化检测双阈值：全局 blockHash 位差率（分布式变化）+ 分块亮度差（局部变化，任一块超限即变化）。
    * blockThresh 单位为亮度（0-255），默认 8 ≈ 3%；阈值需按真机噪声实测校准（roadmap 条目13）。 */
@@ -284,6 +287,23 @@ function reply(id, ok, data, done) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 /* ────────────────────────── 设备 / 连接 / 截图 ────────────────────────── */
+/**
+ * 截一张新图，失败即抛。**必须查 status**：截图失败时 `wait()` 不抛，`get()` 给的是控制器缓存的
+ * 上一张——不查就会把断线前的画面当新帧，"画面没变"的结论全是假的。
+ */
+async function grabScreen(ctrl = S.ctrl) {
+  const job = ctrl.post_screencap()
+  await job.wait()
+  if (ctrl !== S.ctrl) throw new Error('截图期间设备连接已改变')
+  if (job.status !== undefined && Number(job.status) !== STATUS.succeeded) {
+    throw new Error('截图失败，status=' + job.status + '（设备可能已断开）')
+  }
+  const buf = job.get()
+  if (!buf || buf.byteLength < 9) throw new Error('截图为空')
+  const png = Buffer.from(buf)
+  return { png, dec: pngDecode(png) }
+}
+
 async function cmdProbe() {
   const m = loadMaa()
   const out = { version: null, adb: null, win32: null, errors: [] }
@@ -307,11 +327,7 @@ async function cmdScreencapProbe(args) {
   const interval = Math.min(20000, Math.max(500, Number(args.intervalMs ?? 3000)))
   const grab = async () => {
     try {
-      const j = S.ctrl.post_screencap()
-      await j.wait()
-      const buf = j.get()
-      if (!buf || buf.byteLength < 9) return { ok: false, error: '空截图' }
-      const dec = pngDecode(Buffer.from(buf))
+      const { dec } = await grabScreen()
       const rgb = toRgb(dec)
       const hash = blockHash(rgb, dec.w, dec.h)
       /* 黑帧判定用平均亮度：全黑截图的 mean≈0，正常画面几十起步；阈值取 8 有充分余量 */
@@ -637,13 +653,9 @@ async function cmdConnect(args) {
   /* 预热一次截图，取控制器分辨率（默认短边 720 的坐标系，pipeline 的 roi/模板即此空间） */
   let res = null
   try {
-    const j = ctrl.post_screencap(); await j.wait()
-    const buf = j.get()
-    if (buf && buf.byteLength > 8) {
-      const dec = pngDecode(Buffer.from(buf))
-      S.fullW = dec.w; S.fullH = dec.h
-      res = { w: dec.w, h: dec.h, bytes: buf.byteLength }
-    }
+    const { png, dec } = await grabScreen()
+    S.fullW = dec.w; S.fullH = dec.h
+    res = { w: dec.w, h: dec.h, bytes: png.length }
   } catch (e) { res = { error: String(e.message) } }
   return {
     ok: true,
@@ -673,14 +685,8 @@ async function cmdDisconnect() {
 
 async function cmdScreencap(outFile) {
   if (!S.ctrl) return { ok: false, error: '未连接设备（先 maa_connect）' }
-  const ctrl = S.ctrl
-  const j = ctrl.post_screencap()
-  await j.wait()
-  if (S.ctrl !== ctrl) return { ok: false, error: '截图期间设备连接已改变' }
-  const buf = j.get()
-  if (!buf || buf.byteLength < 8) return { ok: false, error: '截图为空' }
-  const b = Buffer.from(buf)
-  const dec = pngDecode(b)
+  let b, dec
+  try { ({ png: b, dec } = await grabScreen()) } catch (e) { return { ok: false, error: String(e && e.message || e) } }
   /* 截图也是一次观测：进环、进 L0（有捕获身份，可被 kf promote --seq 指定升格） */
   pushFrame(dec, b)
   const d = defaultOutFile(S.runDir, 'screencap');
@@ -838,18 +844,8 @@ function persistActionFrame(ent, source) {
 async function captureNow(source, persist = false) {
   if (!S.ctrl) return { ok: false, error: '未连接设备' }
   try {
-    const ctrl = S.ctrl
-    const j = ctrl.post_screencap()
-    await j.wait()
-    if (ctrl !== S.ctrl) return { ok: false, error: '截图期间设备连接已改变' }
-    if (j.status !== undefined && Number(j.status) !== STATUS.succeeded) {
-      return { ok: false, error: '截图失败，status=' + j.status }
-    }
-    const buf = j.get()
-    if (!buf || buf.byteLength < 8) return { ok: false, error: '空截图' }
-    const b = Buffer.from(buf)
-    const dec = pngDecode(b)
-    const ent = pushFrame(dec, b)
+    const { png, dec } = await grabScreen()
+    const ent = pushFrame(dec, png)
     l0AnchorAdd({ ...ent, source }, true)
     const out = { ok: true, seq: ent.seq, t: ent.t, w: ent.w, h: ent.h }
     /* 动作帧持久化：一次性 CLI 下 seq 无消费者（daemon 死后 frame_get 不存），
@@ -926,34 +922,45 @@ function pushEvent(ev) {
   send({ kind: 'event', ev: anchored })
 }
 
-async function streamTick() {
+function scheduleTick(delay) {
+  clearTimeout(S.streamTimer)
+  const gen = S.streamGen
+  S.streamTimer = setTimeout(() => streamTick(gen), delay)
+}
+
+async function streamTick(gen) {
+  if (gen !== S.streamGen) return
+  S.streamTimer = null
   /* 控制器没了（典型：connect 会先销毁旧 Controller 再重建）时**必须把流的开关也关掉**：
    * 只 return 不排期会让循环静默死掉，而 S.stream 仍是 true → 之后的 stream_start 被"已启动"挡回去，
    * 表现为"重连后一帧都不来"（实测：seq 卡死、screencap 却正常）。 */
   if (!S.ctrl) {
-    S.stream = false
-    if (S.streamTimer) { clearTimeout(S.streamTimer); S.streamTimer = null }
+    await cmdStreamStop()
     send({ kind: 'stream_stopped', reason: '控制器已销毁（connect 会重建控制器，需要时重新 stream_start）' })
     return
   }
-  if (!S.stream) return
   const t0 = Date.now()
-  const ctrl = S.ctrl
   try {
-    const j = ctrl.post_screencap()
-    await j.wait()
-    if (!S.stream || S.ctrl !== ctrl) return
-    const buf = j.get()
-    if (buf && buf.byteLength > 8) pushFrame(pngDecode(Buffer.from(buf)), Buffer.from(buf))
+    const { png, dec } = await grabScreen()
+    if (gen !== S.streamGen) return
+    pushFrame(dec, png)
+    S.streamFails = 0
+    for (const waiter of S.waiters) waiter.fails = 0
   } catch (e) {
-    send({ kind: 'stream_error', error: String(e && e.message || e) })
+    if (gen !== S.streamGen) return
+    S.streamFails++
+    S.streamError = String(e && e.message || e)
+    /* 两次轮询之间也可能先连败再恢复。第二次失败时就记下原因，直到该 wait 读到。 */
+    for (const waiter of S.waiters) {
+      if (++waiter.fails === 2) waiter.error ??= S.streamError
+    }
+    send({ kind: 'stream_error', error: S.streamError })
   }
-  if (!S.stream || S.ctrl !== ctrl) return
-  const elapsed = Date.now() - t0
-  const recent = S.ring.slice(-3)
-  const quiet = S.quietNow || (recent.length >= 2 && recent.every((r) => r.diff <= S.changeGlobal))
-  const wait = quiet ? 1000 : Math.max(60, Math.round(1000 / Math.max(1, S.streamFps)))
-  S.streamTimer = setTimeout(streamTick, Math.max(0, wait - elapsed))
+  /* 降频只在"上一帧一点没变"时：局部动画的整帧位差很小，按它降频会漏掉动画、把转圈当静止。
+   * 有人在 wait 时也不降，否则 1 秒一帧撑不起 600ms 的安静窗口。 */
+  const slow = S.streamFails > 0 || (S.quietNow && S.waiters.size === 0)
+  const wait = slow ? 1000 : Math.max(60, Math.round(1000 / Math.max(1, S.streamFps)))
+  scheduleTick(Math.max(0, wait - (Date.now() - t0)))
 }
 
 async function cmdStreamStart(args) {
@@ -969,7 +976,10 @@ async function cmdStreamStart(args) {
   if (!S.stream) {
     S.stream = true
     S.quietNow = false
-    S.streamTimer = setTimeout(streamTick, 0)
+    scheduleTick(0)
+  } else if (S.streamTimer) {
+    /* 静止时下一张可能要近 1 秒后才截：调用方要的是现在的画面 */
+    scheduleTick(0)
   }
   return {
     ok: true, fps: S.streamFps, scale: S.streamScale, maxFrames: S.maxFrames,
@@ -979,6 +989,9 @@ async function cmdStreamStart(args) {
 }
 async function cmdStreamStop() {
   S.stream = false
+  S.streamGen++
+  S.streamFails = 0
+  S.streamError = null
   if (S.streamTimer) { clearTimeout(S.streamTimer); S.streamTimer = null }
   return { ok: true }
 }
@@ -988,6 +1001,7 @@ function cmdStreamStatus() {
     maxFrames: S.maxFrames, seq: S.seq, ring: S.ring.length,
     events: S.events.length, full: S.fullW ? [S.fullW, S.fullH] : null,
     session: S.session,
+    failStreak: S.streamFails, lastError: S.streamError,
   }
 }
 
@@ -1205,45 +1219,69 @@ async function cmdWait(args) {
   const thr = Number(args.threshold ?? 3)
   const roiIn = readRoi(args.roi)
   if (roiIn.error) return { ok: false, error: roiIn.error }
-  /* 一帧都没有就别空转到超时再报"画面持续变化"——那是**假原因**，会让人去调阈值。
-   * 与 frame_get 同一口径：先要观测。 */
-  if (!S.ring.length) {
-    return {
-      ok: false,
-      error: '缓冲无任何帧：wait 判的是帧流（变化事件 / ROI 逐帧均值差），没有帧就无从判断稳定与否。先 screencap 或 stream start 产生观测。',
-    }
+  /* 没有新帧进来就无从判断，别空转到超时再报"画面持续变化"——那是**假原因**，会让人去调阈值。 */
+  if (!S.stream) {
+    return { ok: false, error: '帧流没在跑：wait 看的是新进来的画面，没有新帧就无从判断稳定与否。先 stream start。' }
   }
   const t0 = Date.now()
-  let lastPairSeq = null
+  const gen = S.streamGen
+  const startSeq = S.seq
+  /* change 从最近一对旧帧比起（刚点完就 wait change 时，变化可能已经发生过了） */
+  let last = mode === 'change' ? S.ring.at(-2) ?? S.ring.at(-1) ?? null : null
+  let first = null        // 命令开始后的第一张新帧
+  let movedAt = 0         // roi 内最近一次变化的帧时刻
+  let lastMove = 0        // 最近一次画面变化（含整帧 change 事件）
   let lastDiff = null
-  while (Date.now() - t0 < timeout) {
-    const n = S.ring.length
-    const cur = n ? S.ring[n - 1] : null
-    const prev = n > 1 ? S.ring[n - 2] : null
-    if (!cur) { await sleep(80); continue }
-    if (roiIn.roi && prev && prev.seq !== lastPairSeq) {
-      lastPairSeq = prev.seq
-      const d = roiMeanDiff(prev, cur, roiIn.roi)
-      if (d !== null) lastDiff = d
-    }
-    const recentChange = S.events.some((e) => e.type === 'change' && Date.now() - e.t < quietMs)
-    const roiMoving = roiIn.roi ? (lastDiff !== null && lastDiff >= thr) : false
-    const moving = recentChange || roiMoving
-    if (mode === 'stable' ? !moving : moving) {
-      return {
-        ok: true, mode, satisfied: true, waitedMs: Date.now() - t0, seq: cur.seq, quietMs,
-        ...(roiIn.roi ? { roi: roiIn.roi, threshold: thr, lastRoiMeanDiff: lastDiff } : {}),
-        ...(mode === 'change' ? { note: '画面已动（change 事件或 ROI 均值差超阈）——注意这只说明"动了"，不说明"到了目标界面"；到了哪一屏要用识别或留存帧复核' } : {}),
+  const waiter = { fails: 0, error: null }
+  S.waiters.add(waiter)
+  /* 降频中的循环可能要近 1 秒后才截下一张：立刻补一拍 */
+  if (S.streamTimer) scheduleTick(0)
+  try {
+    for (;;) {
+      if (gen !== S.streamGen) return { ok: false, error: '等待期间帧流停过（stream stop 或重新 connect）：前后画面接不上，重新 wait' }
+      /* 单次失败可能只是瞬时，连着两次才算设备出了问题 */
+      if (waiter.error !== null) {
+        return { ok: false, error: '帧流连续 2 次截图失败，没有新画面可判：' + waiter.error }
       }
+      if (Date.now() - t0 >= timeout) break
+      /* 命令之前就在失败：设备可能已经恢复，等出下一张的结果再说 */
+      if (S.streamFails >= 2) { await sleep(50); continue }
+      for (const fr of S.ring) {
+        if (fr.seq <= (last ? last.seq : startSeq)) continue
+        if (fr.seq > startSeq) first ??= fr
+        const d = roiIn.roi && last ? roiMeanDiff(last, fr, roiIn.roi) : null
+        if (d !== null) lastDiff = d
+        if (d !== null && d >= thr) movedAt = fr.t
+        last = fr
+      }
+      const change = S.events.findLast((e) => e.type === 'change')
+      lastMove = Math.max(change ? change.t : 0, movedAt)
+      /* stable 只认命令开始后的新帧：它们要跨满 quietMs 且期间没动过。拿旧帧判会在动作刚发出、
+       * 界面还没来得及变时立刻"成立"。 */
+      const ok = mode === 'change'
+        ? lastMove > t0 - quietMs
+        : first !== null && last.t - Math.max(first.t, lastMove) >= quietMs
+      if (ok) {
+        return {
+          ok: true, mode, satisfied: true, waitedMs: Date.now() - t0, seq: S.seq, quietMs,
+          ...(roiIn.roi ? { roi: roiIn.roi, threshold: thr, lastRoiMeanDiff: lastDiff } : {}),
+          ...(mode === 'change' ? { note: '画面已动（change 事件或 ROI 均值差超阈）——注意这只说明"动了"，不说明"到了目标界面"；到了哪一屏要用识别或留存帧复核' } : {}),
+        }
+      }
+      await sleep(50)
     }
-    await sleep(100)
-  }
+  } finally { S.waiters.delete(waiter) }
   const cur = S.ring.length ? S.ring[S.ring.length - 1] : null
+  const none = S.seq === startSeq
   return {
     ok: true, mode, satisfied: false, waitedMs: Date.now() - t0, timeout, seq: cur ? cur.seq : null,
     ...(roiIn.roi ? { roi: roiIn.roi, threshold: thr, lastRoiMeanDiff: lastDiff } : {}),
-    warn: mode === 'stable'
-      ? '超时仍未稳定（' + timeout + 'ms 内持续变化）：目标界面可能本来就在动（动画/加载/字幕），或阈值偏严——先 calibrate 定噪声地板再起流。'
+    warn: none
+      ? '超时未成立：' + timeout + 'ms 里一张新画面都没来，判断不了动没动。设备可能断开或卡死——先看 maafw-live device，再重新 connect。'
+      : mode === 'stable'
+      ? first === null || lastMove <= first.t
+        ? '超时未成立，但没看到画面在动：' + timeout + 'ms 内的新帧还没跨满 ' + quietMs + 'ms 的安静窗口——加大 --timeout 或减小 --quiet。'
+        : '超时仍未稳定（' + timeout + 'ms 内持续变化）：目标界面可能本来就在动（动画/加载/字幕），或阈值偏严——先 calibrate 定噪声地板再起流。'
       : '超时仍未见变化：画面在这段时间内没动过。先确认目标是否已经在该界面，或动作是否真的生效（比对动作回执的 retention.before/after）。',
   }
 }
@@ -3614,14 +3652,11 @@ async function cmdCalibrate(args) {
   const ctrl = S.ctrl
   for (let i = 0; i < frames; i++) {
     if (ctrl !== S.ctrl) return { ok: false, error: '校准期间设备连接已改变' }
-    const j = ctrl.post_screencap()
-    await j.wait()
-    if (ctrl !== S.ctrl) return { ok: false, error: '校准期间设备连接已改变' }
-    const buf = j.get()
-    if (!buf || buf.byteLength < 8) return { ok: false, error: '第 ' + (i + 1) + ' 帧截图失败' }
-    const b = Buffer.from(buf)
-    const dec = pngDecode(b)
-    pushFrame(dec, b)   // 校准采集也是观测（进环进 L0，可复核）
+    let png, dec
+    try { ({ png, dec } = await grabScreen(ctrl)) } catch (e) {
+      return { ok: false, error: '第 ' + (i + 1) + ' 帧：' + String(e && e.message || e) }
+    }
+    pushFrame(dec, png)   // 校准采集也是观测（进环进 L0，可复核）
     const small = downscale(toRgb(dec), dec.w, dec.h, S.streamScale)
     const { hash, means } = blockAnalyze(small.data, small.w, small.h)
     if (last) {

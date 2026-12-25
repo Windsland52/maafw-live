@@ -85,12 +85,16 @@ export const screencap = (c: DaemonClient, out?: string) =>
  * 为什么需要这一帧：L0 是进程态，一次性命令（`crop` / `annotate` / `color`）每次 spawn 自己的
  * daemon，不先截一帧就没有原图可用。为什么必须删：daemon 收帧时就把像素读进缓冲了，
  * 落盘那份只为喂它一次——不删就是每跑一次在系统临时目录留一张 720p 截图（实测攒到 42 张 / 54MB）。
- * 失败不抛：没有观测时命令自己会报"先 screencap / stream"这类可行动的错。
+ * 失败不抛，但必须回给调用方：会话里缓冲非空，截帧失败后接着跑就是拿旧画面当现场。
  */
-export async function seedObservation(c: DaemonClient, prefix: string): Promise<void> {
+export async function seedObservation(c: DaemonClient, prefix: string): Promise<{ seq?: number; error?: string }> {
   const file = join(tmpdir(), 'maafw_' + prefix + '_' + Date.now() + '.png')
   try {
-    await screencap(c, file).catch(() => null)
+    const r = await screencap(c, file)
+    if (r.ok === false) return { error: '截帧失败：' + String(r.error ?? '未知原因') }
+    return typeof r.seq === 'number' ? { seq: r.seq } : {}
+  } catch (e) {
+    return { error: '截帧失败：' + (e instanceof Error ? e.message : String(e)) }
   } finally {
     try { rmSync(file, { force: true }) } catch { /* ignore */ }
   }

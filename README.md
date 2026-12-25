@@ -54,7 +54,7 @@ npm link            # 之后可直接 maafw-live --help
 | `maafw-live disconnect` | 断开并销毁 Tasker / Resource / Controller |
 | `maafw-live screencap` | 截一帧并落盘（同时进 L0 缓存，有捕获身份可升格） |
 | `maafw-live frame` | 帧流状态与历史帧取用（可带 ROI，按该帧捕获时尺寸换算）；`--src full` 取控制器分辨率原图，降级为小图会明说并判 findings |
-| `maafw-live wait` | 状态谓词：`stable`（画面静下来）/ `change`（画面动了）——取代调用方硬睡时钟；**超时不是失败**，是观测结果（退出 3） |
+| `maafw-live wait` | 状态谓词：`stable`（画面静下来）/ `change`（画面动了）——取代调用方硬睡时钟，要先 `stream start`；**超时不是失败**，是观测结果（退出 3） |
 | `maafw-live events` | 查帧流事件（stable/change/run），每条带画面锚点与 retained 状态；`--watch <ms>` 自起帧流现场采集 |
 | `maafw-live run` | 运行 pipeline；项目模式合成 pipeline_override 四级链；`--timeout 0` 不自动停；退出码按任务级 `record.ok`；`--watch` 跟随日志（文件 / glob / 目录取最新一个，日更轮转不丢），`--watch-include`/`--watch-exclude` 正则筛行 |
 | `maafw-live stop` | 停止运行中的任务 |
