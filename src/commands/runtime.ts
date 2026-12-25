@@ -8,7 +8,7 @@ import { mkdirSync } from 'node:fs'
 import { invalidOptionValue, loadInterface } from '../interface/index.js'
 import { watchLogs, type WatchStats } from '../runtime/log-watch.js'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { defaultRunDir, DaemonCallError } from '../client/daemon.js'
+import { defaultRunDir, DaemonCallError, type DaemonClient } from '../client/daemon.js'
 import { EXIT, fail, type Command, type CommandResult, type ExitCode } from '../protocol.js'
 import { parseOptionArgs } from '../option-args.js'
 import * as act from '../runtime/actions.js'
@@ -90,6 +90,12 @@ export function rejectOptions(project: string | undefined, options: ReturnType<t
   const loaded = project ? loadInterface(project) : null
   const bad = loaded?.controllers.length ? invalidOptionValue(loaded, { optionCases: options.cases, optionFields: options.fields }) : null
   return bad ? fail('OPTION_INVALID', bad, '任务没有开跑；名称区分大小写', EXIT.USAGE) : null
+}
+
+/** 失败时附上的原生日志；没有就什么都不写 */
+function nativeLogTail(client: DaemonClient): string[] {
+  const tail = client.logTail(20)
+  return tail.length ? ['', 'daemon 原生日志尾部：', ...tail.map((l) => '  ' + l)] : []
 }
 
 /** daemon 抛出的错误翻译成结构化失败。退出码按错误的**性质**分：
@@ -797,7 +803,7 @@ export const runCommand: Command = {
             ...nodes.map((n) => '  [' + n.status + '] ' + n.name + '  ' + n.ms + 'ms'),
           ]
           if (!taskOk) {
-            human.push('', 'daemon 原生日志尾部：', ...client.logTail(20).map((l) => '  ' + l))
+            human.push(...nativeLogTail(client))
             /* agent 缺位的失败归因：原生层只会说 Action is null，翻译成可行动的诊断 */
             if (/Action is null|Recognition is null/.test(client.logTail(40).join('\n'))) {
               const agents = s.plan?.loaded.agents ?? []
