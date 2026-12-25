@@ -255,6 +255,7 @@ const S = {
   events: [],                          // {type:'change'|'stable', seq, t, diff, dur?}
   framesMeta: [],                      // {seq,t,hash,diff,w,h}（元数据）
   quietNow: false, stableCount: 0,
+  changeHead: 0,                       // 当前这簇变化的开头帧 seq
   lastPng: null,
   runActive: false,
   /* 本次 run 的身份：stop 按 id 生效，覆盖准备阶段。不得在准备结束时无条件清掉停止旗。 */
@@ -268,7 +269,7 @@ const S = {
   agentBind: null,
   agentCleanup: null,
   /* L0 原图有界缓存（关键帧留存契约 §1-2）：滚动区=最近 K 张原图（"刚看到就能留"）；
-   * 锚区=change/stable 事件锚点、动作边界、run 起止（各自 FIFO，容量有界可配）。
+   * 锚区=change/stable 事件锚点、动作边界、run 起止与节点（淘汰次序见 dropAnchor，容量有界可配）。
    * 张数之外还有字节预算：跨两区唯一 seq 去重计字节，超限先淘汰滚动区（锚区是策展证据，
    * 滚动区只是"最近"）；Buffer 由两区共享，只有两区都淘汰才真正释放。 */
   l0: {
@@ -726,11 +727,18 @@ function l0AnchorAdd(entry, relabel = false) {
     return
   }
   S.l0.anchor.push(entry)
-  if (S.l0.anchor.length > S.l0.anchorCap) S.l0.anchor.splice(0, S.l0.anchor.length - S.l0.anchorCap)
+  while (S.l0.anchor.length > S.l0.anchorCap) dropAnchor()
   l0EvictToBudget()
 }
 
-/** 字节预算淘汰：唯一 seq 去重计总字节，超限先淘汰滚动区最旧、仍超再淘汰锚区最旧。 */
+/** 锚区淘汰一张：先丢最旧的画面事件（change/stable，随便一段动画就有一串），
+ * 没有了才动动作 / run / 节点锚点——那些是事后复核要按 seq 取的。 */
+function dropAnchor() {
+  const i = S.l0.anchor.findIndex((x) => x.source === 'change' || x.source === 'stable')
+  return S.l0.anchor.splice(Math.max(0, i), 1)[0]
+}
+
+/** 字节预算淘汰：唯一 seq 去重计总字节，超限先淘汰滚动区最旧、仍超再淘汰锚区（次序见 dropAnchor）。 */
 function l0EvictToBudget() {
   const cap = S.l0.bytesCap
   if (!(cap > 0)) return
@@ -745,7 +753,7 @@ function l0EvictToBudget() {
       S.l0.roll.shift()
       if (!S.l0.anchor.some((x) => x.seq === r0.seq)) total -= bytesOf(r0)
     } else if (S.l0.anchor.length) {
-      total -= bytesOf(S.l0.anchor.shift())
+      total -= bytesOf(dropAnchor())
     } else break
     S.l0.evicted++
   }
@@ -767,7 +775,7 @@ function pushFrame(dec, png) {
   if (S.ring.length > S.maxFrames) S.ring.shift()
   S.fullW = dec.w; S.fullH = dec.h
   const session = { daemon: S.daemonId, gen: S.connGen, kind: S.session?.kind ?? null, target: S.session?.target ?? null }
-  const l0 = { seq: fr.seq, t: fr.t, png, w: dec.w, h: dec.h, session }
+  const l0 = { seq: fr.seq, t: fr.t, png, w: dec.w, h: dec.h, scale: S.streamScale, session }
   S.l0.roll.push(l0)
   if (S.l0.roll.length > S.l0.rollCap) S.l0.roll.splice(0, S.l0.roll.length - S.l0.rollCap)
   l0EvictToBudget()
@@ -781,7 +789,7 @@ function pushFrame(dec, png) {
     try { fs.writeFileSync(tmp, preview); fs.renameSync(tmp, S.previewPath) } catch (e) { /* 落盘失败不致命 */ }
   }
   send({ kind: 'frame', meta, preview: S.previewPath })
-  /* 变化 / 稳定事件（400ms 窗口合并）；锚区只收"新事件"的首帧，合并窗口内不重复入锚。
+  /* 变化 / 稳定事件（400ms 窗口合并）；每个事件在锚区最多两张：开头那帧和合并后最新那帧。
    * 双阈值：全局位差率管分布式小变化，分块亮度差管局部小区域变化（小区域位差占比低，
    * 单看全局阈值会漏检且漏检导致降频加剧漏检）。变化事件携带变化区域 bbox（小图与控制器两套坐标）。 */
   let changed = null
@@ -799,6 +807,8 @@ function pushFrame(dec, png) {
     if (last && last.type === 'change' && fr.t - last.t < 400) {
       /* 合并同簇：seq/t/diff 前移，**frame 锚点必须跟着前移**——否则事件指向的是簇内第一帧，
        * 而调用方看到的 t/seq 是最后一帧，锚点与内容对不上（同一类"回执与事实不符"）。 */
+      /* 开头那帧留着：推送只在开头发一次，消费推送的一方手里只有它的 seq */
+      S.l0.anchor = S.l0.anchor.filter((x) => x.seq !== last.seq || x.source !== 'change' || x.seq === S.changeHead)
       last.t = fr.t; last.seq = fr.seq; last.diff = Math.max(last.diff, diff)
       l0AnchorAdd({ ...l0, source: 'change' })
       last.frame = eventFrameAnchor(fr.seq)
@@ -807,6 +817,7 @@ function pushFrame(dec, png) {
        * 反过来的话刚发出的 change/stable 事件会自报 `retained:'gone'`——明明它自己就是
        * 触发入锚区的那一帧（实测就是这么错了一次）。 */
       l0AnchorAdd({ ...l0, source: 'change' })
+      S.changeHead = fr.seq
       pushEvent({
         type: 'change', seq: fr.seq, t: fr.t, diff: Math.round(diff * 1000) / 1000,
         ...(changed ? { blocks: changed.blocks.length, region: changed.region } : {}),
@@ -1012,8 +1023,7 @@ function cmdStreamStatus() {
  * **退出即断连**——它拿不到"过去发生过什么"，只能自己开着会话边跑边收。于是本仓 G7 的
  * 诉求（`events` 不该只在 repl 里）落不到"客户端本地环"上，只能让 daemon 按需吐出它自己那份。
  *
- * 与 REPL 的 `events` 是**同一份数据**（同一个 `S.events`），只是取用方式不同：
- * REPL 边收推送边留本地副本，CLI 每次现查。两处渲染共用 `frame` 锚点字段。
+ * REPL 的 `events` 也走这里：画面还能不能取会随淘汰变化，客户端收到推送时留的副本说了不算。
  *
  * `since` 支持按 seq 增量拉取（长跑时反复查询不必重传全量）；`limit` 从尾部截取。
  */
@@ -1031,7 +1041,8 @@ function cmdEventsList(args) {
     matched: all.length,
     cap: 1200,
     truncated: all.length > picked.length,
-    events: picked,
+    /* 锚点按现在的 L0 重查：入环时能取的画面，此刻可能已经淘汰 */
+    events: picked.map((e) => ({ ...e, frame: eventFrameAnchor(e.seq) })),
   }
 }
 
@@ -1062,10 +1073,24 @@ function findL0(seq) {
   return S.l0.roll.find((e) => e.seq === seq) || S.l0.anchor.find((e) => e.seq === seq) || null
 }
 
+/**
+ * 按 seq 取观测帧（缺省最新）。锚区比环留得久：滚出环的从原图按捕获时的 scale 重算小图，
+ * 解码结果放 `dec`，要原图像素的调用方不必再解一遍。只要原图字节的直接用 findL0。
+ */
+function findFrame(seq) {
+  if (seq === undefined || seq === null) return S.ring[S.ring.length - 1] ?? null
+  const hit = S.ring.find((r) => r.seq === Number(seq))
+  if (hit) return hit
+  const l0 = findL0(Number(seq))
+  if (!l0) return null
+  const dec = pngDecode(l0.png)
+  const small = downscale(toRgb(dec), dec.w, dec.h, l0.scale)
+  const { hash, means } = blockAnalyze(small.data, small.w, small.h)
+  return { seq: l0.seq, t: l0.t, rgb: small.data, w: small.w, h: small.h, fw: dec.w, fh: dec.h, hash, means, diff: null, dec }
+}
+
 function cmdFrameGet(args) {
-  let fr = null
-  if (args.seq === undefined || args.seq === null) fr = S.ring[S.ring.length - 1]
-  else fr = S.ring.find((r) => r.seq === Number(args.seq))
+  const fr = findFrame(args.seq)
   if (!fr) return { ok: false, error: '帧不在缓冲中（seq=' + args.seq + '，范围 ' + (S.ring[0] ? S.ring[0].seq : 0) + '..' + S.seq + '）' }
   const outFile = args.out || defaultOutFile(S.runDir, 'frame-' + fr.seq).file
   const roiIn = readRoi(args.roi)
@@ -1086,7 +1111,7 @@ function cmdFrameGet(args) {
   let full = null
   if (l0hit) {
     try {
-      const dec = pngDecode(l0hit.png)
+      const dec = fr.dec ?? pngDecode(l0hit.png)
       full = { dec, w: dec.w, h: dec.h }
     } catch (e) { full = null }
   }
@@ -1290,8 +1315,8 @@ async function cmdWait(args) {
  * 帧流事件给的是"整帧哪里变了"，而离散网格（棋盘 / 背包 / 技能格）要的是"每格变了多少"——
  * 本案要用它判断"一次拖动选中了哪几格"，当时只能自己写脚本逐格比对。 */
 function cmdFrameDiff(args) {
-  const a = S.ring.find((r) => r.seq === Number(args.a))
-  const b = S.ring.find((r) => r.seq === Number(args.b))
+  const a = findFrame(Number(args.a))
+  const b = findFrame(Number(args.b))
   if (!a || !b) {
     return { ok: false, error: '帧不在缓冲中（a=' + args.a + ' b=' + args.b + '，范围 ' + (S.ring[0] ? S.ring[0].seq : 0) + '..' + S.seq + '）' }
   }
@@ -2198,14 +2223,13 @@ async function cmdRecoTest(args) {
    * daemon 自己写的那份临时 PNG **用完即删**——不删就是每跑一次漏一个（CLI 侧的截帧泄漏是同一类，
    * 现场实测攒过 42 张；这条 `--seq` 路径同理，只是本机还没被触发过）。 */
   let imageFile = null
-  let tempImage = null
+  let imagePng = null       // 要落成临时文件的字节，参数都校验过才写
+  let warn = null
   let meta = {}
   if (args.kfSource) {
     const kf = readKfCropSource(args.kfSource)
     if (kf.error) return { ok: false, error: kf.error }
-    imageFile = path.join(os.tmpdir(), 'maa_reco_kf_' + Date.now() + '.png')
-    fs.writeFileSync(imageFile, kf.png)     // 库帧原样字节，不重编码（裁剪无关，reco 只读这一张）
-    tempImage = imageFile
+    imagePng = kf.png     // 库帧原样字节，不重编码（裁剪无关，reco 只读这一张）
     meta = { source: kf.source.id, sha256: kf.source.sha256, w: kf.dec.w, h: kf.dec.h, ctrlW: kf.dec.w, ctrlH: kf.dec.h }
   } else if (args.image) {
     imageFile = String(args.image)
@@ -2214,14 +2238,22 @@ async function cmdRecoTest(args) {
     try { size = pngHeaderSize(fs.readFileSync(imageFile)) } catch (e) { /* 读不到留给子进程报错 */ }
     meta = { source: args.image, ...(size ? { w: size.w, h: size.h } : {}) }
   } else {
-    const fr = args.seq !== undefined && args.seq !== null
-      ? S.ring.find((r) => r.seq === Number(args.seq))
-      : S.ring[S.ring.length - 1]
-    if (!fr) return { ok: false, error: '缓冲无可用帧（seq=' + args.seq + '）' }
-    imageFile = path.join(os.tmpdir(), 'maa_reco_img_' + Date.now() + '.png')
-    fs.writeFileSync(imageFile, pngEncodeRGB(fr.rgb, fr.w, fr.h))
-    tempImage = imageFile
-    meta = { seq: fr.seq, w: fr.w, h: fr.h, t: fr.t }
+    /* 模板与 roi 都是控制器分辨率：原图还在就用原图，缩小图上 1.0 分的模板也会测成未命中 */
+    const l0 = findL0(Number(args.seq ?? S.seq))
+    if (l0) {
+      imagePng = l0.png
+      meta = { seq: l0.seq, t: l0.t, w: l0.w, h: l0.h, ctrlW: l0.w, ctrlH: l0.h, source: 'l0-full' }
+    } else {
+      const fr = findFrame(args.seq)
+      if (!fr) return { ok: false, error: '缓冲无可用帧（seq=' + args.seq + '）' }
+      imagePng = pngEncodeRGB(fr.rgb, fr.w, fr.h)
+      const degraded = fr.w !== fr.fw || fr.h !== fr.fh
+      meta = { seq: fr.seq, t: fr.t, w: fr.w, h: fr.h, ctrlW: fr.fw, ctrlH: fr.fh, source: 'l1-ring', degraded }
+      if (degraded) {
+        warn = 'seq=' + fr.seq + ' 的原图已淘汰，本次在 ' + fr.w + 'x' + fr.h + ' 小图上识别（原图 ' + fr.fw + 'x' + fr.fh +
+          '）：模板与 roi 都对不上比例，未命中不说明问题。重新截一帧再测，或先 kf promote 留存'
+      }
+    }
   }
   /* --node：整节点 JSON 原样透传给子进程（V1 扁平 / V2 嵌套由框架解析，daemon 不转换） */
   const node = args.node && typeof args.node === 'object' && !Array.isArray(args.node) ? args.node : null
@@ -2269,6 +2301,10 @@ async function cmdRecoTest(args) {
   } else cases.push(baseParam)
   let r = null
   try {
+    if (imagePng) {
+      imageFile = path.join(os.tmpdir(), 'maa_reco_img_' + randomUUID() + '.png')
+      fs.writeFileSync(imageFile, imagePng)
+    }
     const childBudget = recoChildBudgetFromArgs(args, cases.length)
     if (childBudget === null) return { ok: false, error: 'budgetMs 必须是有限正数（≤ 2^31-1）：' + String(args.budgetMs) }
     const spawnTimeout = recoSpawnTimeoutMs(childBudget, Date.now() - recoStartedAt)
@@ -2283,7 +2319,7 @@ async function cmdRecoTest(args) {
     }, spawnTimeout)
   } finally {
     /* 子进程已经读完这张图（spawnRecoChild 会等到它退出），此时删除是安全的 */
-    if (tempImage) { try { fs.rmSync(tempImage, { force: true }) } catch (e) { /* ignore */ } }
+    if (imagePng) { try { fs.rmSync(imageFile, { force: true }) } catch (e) { /* ignore */ } }
   }
   /* 回执带资源链与层级：layer=resource 表示这里只到"资源合并结果"，
    * run --project 还会再叠 interface 的四级 pipeline_override（GUI 选项改过同一字段时两者对不上是预期） */
@@ -2297,6 +2333,7 @@ async function cmdRecoTest(args) {
       ok: true, type: shownType, meta, results: r.results, resource, layer: 'resource',
       ...(nodeName ? { nodeName } : {}),
       ...(r.nodeDump ? { nodeDump: r.nodeDump } : {}),
+      ...(warn ? { warn } : {}),
     }
   }
   return {
@@ -2304,6 +2341,7 @@ async function cmdRecoTest(args) {
     error: (r && r.error) || 'reco 失败',
     meta, resource, layer: 'resource',
     ...(r && r.code ? { code: String(r.code) } : {}),
+    ...(warn ? { warn } : {}),
     /* 近邻节点名：`--node-name` 拼错时给出"是不是想跑这个"，CLI/REPL 直接把它变成 hint */
     ...(r && Array.isArray(r.candidates) && r.candidates.length ? { candidates: r.candidates.map(String) } : {}),
     /* 嵌套 custom 的命中位置：让人知道是节点自己，还是 And/Or 里的子识别 */
@@ -2774,11 +2812,11 @@ async function cmdTplCrop(args) {
     kf = readKfCropSource(args.kfSource)
     if (kf.error) return { ok: false, error: kf.error }
   } else {
-    ent = args.seq !== undefined && args.seq !== null
-      ? (S.l0.anchor.find((x) => x.seq === Number(args.seq)) ?? S.l0.roll.find((x) => x.seq === Number(args.seq)))
-      : (S.l0.anchor[S.l0.anchor.length - 1] ?? S.l0.roll[S.l0.roll.length - 1] ?? null)
+    /* 缺省只认最新一帧：它的原图被字节预算淘汰了就报错，不拿锚区里更早的画面顶替 */
+    const seq = Number(args.seq ?? S.seq)
+    ent = findL0(seq)
     if (!ent) {
-      return { ok: false, error: 'L0 无可用原图：先 screencap / stream / 输入产生观测（seq=' + args.seq + '）' }
+      return { ok: false, error: 'L0 无可用原图：先 screencap / stream / 输入产生观测（seq=' + seq + '）' }
     }
   }
   const png = kf ? kf.png : ent.png
@@ -3111,9 +3149,7 @@ function rgbToHsv(r, g, b) {
 }
 
 function cmdColorProbe(args) {
-  const fr = args.seq !== undefined && args.seq !== null
-    ? S.ring.find((r) => r.seq === Number(args.seq))
-    : S.ring[S.ring.length - 1]
+  const fr = findFrame(args.seq)
   if (!fr) {
     return { ok: false, error: '缓冲无可用帧（seq=' + args.seq + '）：先 screencap 或 stream start 产生观测' }
   }
@@ -3393,9 +3429,7 @@ async function cmdAnnotate(args) {
     source = kf.source
     detectionSource = 'kf-frame'
   } else {
-    const fr = args.seq !== undefined && args.seq !== null
-      ? S.ring.find((r) => r.seq === Number(args.seq))
-      : S.ring[S.ring.length - 1]
+    const fr = findFrame(args.seq)
     if (!fr) return { ok: false, error: '缓冲无可用帧（seq=' + args.seq + '）：先 screencap / stream 产生观测' }
     /* 检测面分辨率：有同一 seq 的 L0 全分辨率原图就**优先用它**。
      * 为什么：候选检测的分辨率下限直接决定"小图标能不能被找到"。实测大厅顶部那个 42×55 的图标，
@@ -3408,7 +3442,7 @@ async function cmdAnnotate(args) {
       const l0 = findL0(fr.seq)
       if (l0) {
         try {
-          const dec = pngDecode(l0.png)
+          const dec = fr.dec ?? pngDecode(l0.png)
           det = { rgb: toRgb(dec), w: dec.w, h: dec.h }
         } catch (e) { det = null }
       }

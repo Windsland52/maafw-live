@@ -75,9 +75,10 @@ async function main() {
     check('旧帧全图返回小图尺寸', full.ok && full.w > 0 && full.h > 0 && full.ctrlW === W1)
 
     /* 2. 判据 a：改前同 ROI 裁两次逐字节一致 + 换算尺寸核对 */
+    /* 换算只发生在环形缓冲的小图上；缺省先裁 L0 原图，验不到 */
     const roi = [0, 0, Math.floor(W1 / 2), Math.floor(H1 / 4)]
-    const A = await c.call('frame_get', { seq: oldSeq, roi, out: path.join(runDir, 'a.png') })
-    const A2 = await c.call('frame_get', { seq: oldSeq, roi, out: path.join(runDir, 'a2.png') })
+    const A = await c.call('frame_get', { seq: oldSeq, roi, src: 'ring', out: path.join(runDir, 'a.png') })
+    const A2 = await c.call('frame_get', { seq: oldSeq, roi, src: 'ring', out: path.join(runDir, 'a2.png') })
     check('a. 改前同 ROI 两次裁剪逐字节一致', A.ok && A2.ok && fs.readFileSync(A.path).equals(fs.readFileSync(A2.path)))
     const expW = Math.max(1, Math.round(roi[2] * full.w / W1))
     const expH = Math.max(1, Math.round(roi[3] * full.h / H1))
@@ -94,7 +95,7 @@ async function main() {
     check('新帧跟随新分辨率', fresh.ctrlW === W2, `seq=${fresh.seq} ctrl=${fresh.ctrlW}x${fresh.ctrlH}`)
 
     /* 4. 判据 b：旧 seq 同 ROI 再裁——成功、报旧尺寸、字节一致 */
-    const B = await c.call('frame_get', { seq: oldSeq, roi, out: path.join(runDir, 'b.png') })
+    const B = await c.call('frame_get', { seq: oldSeq, roi, src: 'ring', out: path.join(runDir, 'b.png') })
     check('b. 重连后旧帧裁剪仍成功', B.ok, B.error || '')
     check('b2. 旧帧 ctrlW 仍报捕获时尺寸', B.ctrlW === W1 && B.ctrlH === H1, `期望 ${W1}x${H1}，实际 ${B.ctrlW}x${B.ctrlH}`)
     check('b3. 旧帧裁剪字节与改前一致', B.ok && fs.readFileSync(B.path).equals(fs.readFileSync(A.path)))

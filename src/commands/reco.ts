@@ -311,6 +311,7 @@ export const recoCommand: Command = {
         })
         const results = (r.results as Array<{ param: Record<string, unknown>; ms: number; ok: boolean; detail?: unknown }> | undefined) ?? []
         const shownType = String(r.type ?? type)
+        const warnings: string[] = []
 
         /* ── 能力边界与"查无此节点"要报成明确结论，不能落进"看起来像 miss" ── */
         const code = String(r.code ?? '')
@@ -342,12 +343,17 @@ export const recoCommand: Command = {
         /* roi 越界 = 参数用错空间（repl 侧同一判据，见 runtime/reco-args）。
          * 只有 daemon 回执带 w/h 时才判得动：`--image`（0.3.0 起补 w/h）与 kfSource 都有，
          * 缓冲帧的 meta.seq 分支本来就有；判不动就如实不判，不猜。 */
-        const meta = r.meta as { w?: unknown; h?: unknown } | undefined
+        const meta = r.meta as { w?: unknown; h?: unknown; degraded?: boolean } | undefined
+        const degraded = meta?.degraded === true
+        if (r.warn) warnings.push(String(r.warn))
         const oob = roiOutOfBounds(node || nodeName !== undefined ? undefined : (param.value?.roi as number[] | undefined), meta?.w, meta?.h)
         if (oob) {
-          return fail('ROI_OUT_OF_BOUNDS', oob,
-            '把 roi 按所用图的尺寸给：--image 是控制器空间原图，缓冲帧是 L1 小图（差一个 scale）',
-            EXIT.FINDINGS)
+          return {
+            ...fail('ROI_OUT_OF_BOUNDS', oob,
+              'roi 按所用图的尺寸给：--image 按图片尺寸，缓冲帧按控制器分辨率；degraded 为 true 时才是缩小图',
+              EXIT.FINDINGS),
+            data: { meta }, warnings,
+          }
         }
         /* 离线评估（静态图 / 库帧）标记：防"拿旧截图出分冒充实测"（本仓 G21 同族事故）。
          * 分数可用于调参与回归，不构成真机验收证据；验收判据只认真机 run 的 record.ok。
@@ -384,6 +390,7 @@ export const recoCommand: Command = {
             : []),
           '识别 ' + shownType + '：' + results.length + ' 例' +
             (node ? '（整节点透传）' : nodeName !== undefined ? '（资源原名）' : ''),
+          ...warnings.map((w) => '  警告：' + w),
           ...(offlineEvidence
             ? ['  ⚠ 离线评估（' + (kfSource ? '库帧 --from-kf' : '静态图 --image') +
                 '）：分数可用于调参/回归，不构成真机验收证据——验收只认真机 run 的 record.ok']
@@ -409,7 +416,10 @@ export const recoCommand: Command = {
           human.push('  识别调用报错 ' + failedCount + ' 例（上面标 [报错]）：这不是未命中，先处理原生消息，' +
             '别去调阈值/改 roi')
         }
-        if (th && th.suggest !== null) {
+        if (th && degraded) {
+          /* 小图上的分数跟模板比例对不上，拿它定阈值只会定错 */
+          human.push('  实测最高置信度 ' + th.bestScore + '（小图上测的，不给 threshold 建议）')
+        } else if (th && th.suggest !== null) {
           human.push('  实测最高置信度 ' + th.bestScore + ' → threshold 起点建议 ' + th.suggest +
             '（实测 − 0.1 留余量，换场景会掉；ROI 收紧可再提）')
         } else if (th && th.lowMatch) {
@@ -422,7 +432,7 @@ export const recoCommand: Command = {
            * 判据必须先看有没有命中：OCR 命中时也没有数值分，旧判据会把命中标成"无置信度"。 */
           human.push('  识别未返回任何置信度（' + results.length + ' 例）：这与"分数低的未命中"不同。'
             + '先看 **roi 是否越出所用图的尺寸**（越界会先被上面的校验拦下；没拦下说明尺寸判不动）——'
-            + 'ctrl 坐标的 roi 打在 L1 小图上就是这个签名，实测踩过。再看模板/资源当时是否读得到'
+            + 'degraded 为 true 时用的是缩小图，控制器坐标的 roi 与模板都对不上。再看模板/资源当时是否读得到'
             + '（资源包未加载、模板文件缺失或不可读、临时文件正被杀软扫描）。'
             + '先核对 --resource-dir 与模板是否存在，再重跑一次看是否复现；别当成"画面不匹配"去调阈值')
         }
@@ -444,15 +454,16 @@ export const recoCommand: Command = {
          * 未命中与调用报错都算"跑成了但发现了问题"；全部命中才是 0。 */
         const anyMiss = results.length > 0 && results.some((x) => x.ok !== true)
         return {
-          exitCode: r.ok === false || anyMiss ? EXIT.FINDINGS : EXIT.OK,
+          exitCode: r.ok === false || anyMiss || degraded ? EXIT.FINDINGS : EXIT.OK,
           human,
+          warnings,
           data: {
             ...r,
             results: enriched,
             resource: resourceInfo(chain),
             layer: 'resource',
             paramSource,
-            ...(th ? { thresholdSuggestion: th } : {}),
+            ...(th && !degraded ? { thresholdSuggestion: th } : {}),
             ...(noConfidence ? { noConfidence: true } : {}),
             ...(verdict.missReason ? { missReason: verdict.missReason } : {}),
             ...(verdict.missReasons.length > 1 ? { missReasons: verdict.missReasons } : {}),
