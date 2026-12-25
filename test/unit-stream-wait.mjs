@@ -92,6 +92,31 @@ test('帧流截图失败：不收帧，stream_status 报连续失败，wait 报�
   await until('恢复后清零', () => handlers.stream_status().failStreak === 0)
 })
 
+test('wait 按各自开始时刻计数：先前的失败不计，恢复后再次连败不能漏报', async (t) => {
+  const { S, handlers, cam } = await fixture(t)
+  async function shot(status) {
+    cam.status = status
+    const before = cam.shots
+    await handlers.stream_start({ fps: 1 })
+    await until('补拍', () => cam.shots > before)
+  }
+  await shot(4000)
+  const first = handlers.wait({ mode: 'stable', quiet: 200, timeout: 4000 })
+  await until('初次等待中失败一次', () => S.streamFails === 2)
+  const second = handlers.wait({ mode: 'stable', quiet: 200, timeout: 4000 })
+  await shot(3000)
+  await sleep(100)
+  assert.equal(S.waiters.size, 2, '之前的失败不能和等待中的一次失败凑成两次')
+  await shot(4000)
+  await shot(4000)
+  await shot(3000)
+  for (const result of await Promise.all([first, second])) {
+    assert.equal(result.ok, false, JSON.stringify(result))
+    assert.match(result.error, /连续 2 次截图失败.*4000/)
+  }
+  assert.equal(S.waiters.size, 0)
+})
+
 test('帧流静止降频时再 stream_start：立刻补一张，短的 events --watch 不会误报没有新画面', async (t) => {
   const { S, handlers } = await fixture(t)
   await handlers.stream_start({ fps: 20 })

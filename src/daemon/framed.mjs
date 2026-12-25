@@ -244,7 +244,7 @@ const S = {
   stream: false, streamTimer: null,
   streamGen: 0,                        // 帧流代次：停流即 +1，还在等截图的旧循环与 wait 据此退出
   streamFails: 0, streamError: null,   // 连续截图失败次数与最近一次原因
-  waiters: 0,                          // 正在 wait 的调用数：有人等时帧流不降频
+  waiters: new Set(),                  // 各次 wait 只统计自己开始后的连续失败
   streamFps: 8, streamScale: 480, maxFrames: 120,
   /* 变化检测双阈值：全局 blockHash 位差率（分布式变化）+ 分块亮度差（局部变化，任一块超限即变化）。
    * blockThresh 单位为亮度（0-255），默认 8 ≈ 3%；阈值需按真机噪声实测校准（roadmap 条目13）。 */
@@ -930,15 +930,20 @@ async function streamTick(gen) {
     if (gen !== S.streamGen) return
     pushFrame(dec, png)
     S.streamFails = 0
+    for (const waiter of S.waiters) waiter.fails = 0
   } catch (e) {
     if (gen !== S.streamGen) return
     S.streamFails++
     S.streamError = String(e && e.message || e)
+    /* 两次轮询之间也可能先连败再恢复。第二次失败时就记下原因，直到该 wait 读到。 */
+    for (const waiter of S.waiters) {
+      if (++waiter.fails === 2) waiter.error ??= S.streamError
+    }
     send({ kind: 'stream_error', error: S.streamError })
   }
   /* 降频只在"上一帧一点没变"时：局部动画的整帧位差很小，按它降频会漏掉动画、把转圈当静止。
    * 有人在 wait 时也不降，否则 1 秒一帧撑不起 600ms 的安静窗口。 */
-  const slow = S.streamFails > 0 || (S.quietNow && S.waiters === 0)
+  const slow = S.streamFails > 0 || (S.quietNow && S.waiters.size === 0)
   const wait = slow ? 1000 : Math.max(60, Math.round(1000 / Math.max(1, S.streamFps)))
   scheduleTick(Math.max(0, wait - (Date.now() - t0)))
 }
@@ -1212,16 +1217,16 @@ async function cmdWait(args) {
   let movedAt = 0         // roi 内最近一次变化的帧时刻
   let lastMove = 0        // 最近一次画面变化（含整帧 change 事件）
   let lastDiff = null
-  const failsBefore = S.streamFails
-  S.waiters++
+  const waiter = { fails: 0, error: null }
+  S.waiters.add(waiter)
   /* 降频中的循环可能要近 1 秒后才截下一张：立刻补一拍 */
   if (S.streamTimer) scheduleTick(0)
   try {
     for (;;) {
       if (gen !== S.streamGen) return { ok: false, error: '等待期间帧流停过（stream stop 或重新 connect）：前后画面接不上，重新 wait' }
       /* 单次失败可能只是瞬时，连着两次才算设备出了问题 */
-      if (S.streamFails >= 2 && S.streamFails !== failsBefore) {
-        return { ok: false, error: '帧流连续 ' + S.streamFails + ' 次截图失败，没有新画面可判：' + S.streamError }
+      if (waiter.error !== null) {
+        return { ok: false, error: '帧流连续 2 次截图失败，没有新画面可判：' + waiter.error }
       }
       if (Date.now() - t0 >= timeout) break
       /* 命令之前就在失败：设备可能已经恢复，等出下一张的结果再说 */
@@ -1250,7 +1255,7 @@ async function cmdWait(args) {
       }
       await sleep(50)
     }
-  } finally { S.waiters-- }
+  } finally { S.waiters.delete(waiter) }
   const cur = S.ring.length ? S.ring[S.ring.length - 1] : null
   const none = S.seq === startSeq
   return {
