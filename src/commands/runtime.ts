@@ -5,9 +5,10 @@
  * （控制器规划、资源解析、时间线）都不许写在这里——REPL 与其它壳（编辑器插件、面板）调的是同一批动作函数。
  */
 import { mkdirSync } from 'node:fs'
+import { invalidOptionValue, loadInterface } from '../interface/index.js'
 import { watchLogs, type WatchStats } from '../runtime/log-watch.js'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import { defaultRunDir, DaemonCallError } from '../client/daemon.js'
+import { defaultRunDir, DaemonCallError, type DaemonClient } from '../client/daemon.js'
 import { EXIT, fail, type Command, type CommandResult, type ExitCode } from '../protocol.js'
 import { integerOption, numberList, numberOption, parseInteger, parseOptionArgs } from '../option-args.js'
 import * as act from '../runtime/actions.js'
@@ -78,6 +79,19 @@ const CONNECT_ARG_KEYS = [
 
 export function hasConnectArgs(values: Record<string, unknown>): boolean {
   return CONNECT_ARG_KEYS.some((k) => values[k] !== undefined)
+}
+
+/** `--option` 写错在 pretask 与连接之前就拒绝；接口文件本身读不出来时留给后面的规划去报。 */
+export function rejectOptions(project: string | undefined, options: ReturnType<typeof parseOptionArgs>): CommandResult | null {
+  const loaded = project ? loadInterface(project) : null
+  const bad = loaded?.controllers.length ? invalidOptionValue(loaded, { optionCases: options.cases, optionFields: options.fields }) : null
+  return bad ? fail('OPTION_INVALID', bad, '任务没有开跑；名称区分大小写', EXIT.USAGE) : null
+}
+
+/** 失败时附上的原生日志；没有就什么都不写 */
+function nativeLogTail(client: DaemonClient): string[] {
+  const tail = client.logTail(20)
+  return tail.length ? ['', 'daemon 原生日志尾部：', ...tail.map((l) => '  ' + l)] : []
 }
 
 /** daemon 抛出的错误翻译成结构化失败。退出码按错误的**性质**分：
@@ -521,7 +535,7 @@ export const runCommand: Command = {
   summary: '运行 pipeline：项目模式（推荐）或 resource 目录模式；节点事件按帧序对齐。退出码按任务级 record.ok',
   usage: 'maafw-live run --entry <task> --project <dir> | --resource-dir <dir> [--timeout <ms|0>] [--override <json>] [--preset <name>] [--resource <名|路径>] [--option <键>=<值>|<键>.<字段>=<值>]…\n' +
     '       --option 按次给选项取值（可多次）：<键>=<case 名>（select/switch；checkbox 用逗号分隔）、\n' +
-    '                <键>.<字段>=<值>（input 的输入字段）。优先级 CLI > preset > default_case；\n' +
+    '                <键>.<字段>=<值>（input 的输入字段）。优先级 CLI > preset > default_case > 首个 case；\n' +
     '                input/hotkey 的 pipeline_override 模板靠它替换 {字段名}（hotkey 按控制器 type 映射成键码）\n' +
     '       项目模式的 pretask 在连 Controller **之前**执行（非零退出即中止，--no-pretask 跳过）\n' +
     '       --timeout 0 = 不自动停止（停止权交调用方：事件流判断 + maafw-live stop / 客户端 run_stop）；>0 时超时自动 post_stop\n' +
@@ -581,6 +595,8 @@ export const runCommand: Command = {
     if (parsedOptions.error) {
       return fail('BAD_ARGUMENTS', parsedOptions.error, '例：--option taskOpt=b  --option 章节数.章节号=4', EXIT.USAGE)
     }
+    const rejected = rejectOptions(o.project, parsedOptions)
+    if (rejected) return rejected
     const { cases: optionCases, fields: optionFields } = parsedOptions
     /* run 是"启动工作"类命令：pretask 要跑（P0-2——观测/输入类命令不跑，run 保留）。
      * --no-pretask 显式关。 */
@@ -626,7 +642,7 @@ export const runCommand: Command = {
               ...(Object.keys(optionCases).length ? { optionCases } : {}),
               ...(Object.keys(optionFields).length ? { optionFields } : {}),
             })
-            if (!prep.ok) return fail(prep.code, prep.error, prep.hint, EXIT.FINDINGS)
+            if (!prep.ok) return fail(prep.code, prep.error, prep.hint, prep.code === 'OPTION_INVALID' ? EXIT.USAGE : EXIT.FINDINGS)
             args = prep.args
             resolvedEntry = prep.entry
             extraWarns = prep.warns
@@ -750,7 +766,7 @@ export const runCommand: Command = {
             ...nodes.map((n) => '  [' + n.status + '] ' + n.name + '  ' + n.ms + 'ms'),
           ]
           if (!taskOk) {
-            human.push('', 'daemon 原生日志尾部：', ...client.logTail(20).map((l) => '  ' + l))
+            human.push(...nativeLogTail(client))
             /* agent 缺位的失败归因：原生层只会说 Action is null，翻译成可行动的诊断 */
             if (/Action is null|Recognition is null/.test(client.logTail(40).join('\n'))) {
               const agents = s.plan?.loaded.agents ?? []

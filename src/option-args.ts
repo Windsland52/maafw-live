@@ -5,7 +5,7 @@
  * 知道，判定收口在 `computePipelineOverride` 一处，CLI 与 REPL 各写一套就会分叉。
  *
  * 两种写法：
- * - `<键>=<值>`：select / switch 的 case 名；checkbox 用逗号分隔多个 case
+ * - `<键>=<值>`：select / switch 的 case 名；checkbox 用逗号分隔多个 case，留空 = 一个都不选
  * - `<键>.<字段>=<值>`：input 的输入字段（占位符 `{字段名}` 引用的就是它）
  */
 export interface OptionArgs {
@@ -39,7 +39,7 @@ export function parseOptionArgs(list: unknown): OptionArgs {
       }
       out.fields[key] = { ...(out.fields[key] ?? {}), [field]: rhs }
     } else {
-      out.cases[lhs] = rhs.includes(',') ? rhs.split(',').map((x) => x.trim()).filter(Boolean) : rhs
+      out.cases[lhs] = !rhs.trim() || rhs.includes(',') ? rhs.split(',').map((x) => x.trim()).filter(Boolean) : rhs
     }
   }
   return out

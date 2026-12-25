@@ -10,6 +10,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { dispatchArgv } from '../lib/commands/dispatch.js'
+import { ensureSession } from '../lib/runtime/session.js'
 import { loadInterface } from '../lib/interface/load.js'
 import { resolveResourcePaths } from '../lib/interface/plan.js'
 import { prepareProjectRun } from '../lib/runtime/actions.js'
@@ -159,4 +161,66 @@ test('agent 子进程环境：PI_* 按当前选择生成，且不编 5.14.2 里�
   assert.ok(!('PI_USER_DATA_DIR' in env), 'PI_USER_DATA_DIR 要 MaaFW 5.15.0+，本仓锁 5.14.2')
   assert.match(env.PI_CLIENT_MAAFW_VERSION, /^5\./, 'PI_CLIENT_MAAFW_VERSION 报实际加载的 maa-node 版本')
   assert.ok(!JSON.stringify(env).includes('\n'), 'PI_CONTROLLER / PI_RESOURCE 必须是单行紧凑 JSON')
+})
+
+test('--option 写错选项名、字段、取值或写法 → OPTION_INVALID，不能落回资源原值照跑', (t) => {
+  const dir = writeProject()
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ } })
+  const project = projectOf(dir)
+  project.loaded.options.mat = { name: 'mat', type: 'input', cases: [], inputs: [{ name: 'target', pipelineType: 'int' }] }
+  for (const [optionCases, optionFields, expected] of [
+    [{ taskOptt: 'b' }, {}, /taskOptt 没有在 interface 里定义/],
+    [{ toString: 'b' }, {}, /toString 没有在 interface 里定义/],
+    [{ taskOpt: 'B' }, {}, /taskOpt 没有取值 B（可选：a \/ b）/],
+    [{ taskOpt: ['a', 'b'] }, {}, /只能给一个取值/],
+    [{ taskOpt: [] }, {}, /只能给一个取值/],
+    [{}, { taskOpt: { value: 'b' } }, /要写成 taskOpt=<取值>（可选：a \/ b）/],
+    [{ mat: '5' }, {}, /要写成 mat\.<字段>=<值>（字段：target）/],
+    [{}, { mat: { targte: '5' } }, /没有字段 targte（可选：target）/],
+    [{}, { mat: { target: 'abc' } }, /mat\.target 的值不是 int/],
+  ]) {
+    const prep = prepareProjectRun({ project, entry: '启动', optionCases, optionFields })
+    assert.equal(prep.code, 'OPTION_INVALID', JSON.stringify({ optionCases, optionFields }))
+    assert.match(prep.error, expected)
+  }
+  assert.equal(prepareProjectRun({ project, entry: '启动', optionCases: { taskOpt: 'b' }, optionFields: { mat: { target: '5' } } }).ok, true)
+})
+
+test('run / timing 的 --option 写错 → 退 2，pretask 与设备连接都不发生；会话复用同样退 2', async (t) => {
+  const dir = writeProject()
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ } })
+  const file = path.join(dir, 'interface.json')
+  const mark = path.join(dir, 'pretask-ran')
+  fs.writeFileSync(file, JSON.stringify({
+    ...JSON.parse(fs.readFileSync(file, 'utf8')),
+    pretask: [{ exec: process.execPath, args: ['-e', `require('fs').writeFileSync(${JSON.stringify(mark)}, '')`] }],
+  }))
+  const calls = []
+  const client = {
+    stats: () => ({ alive: true, restarts: 0 }),
+    call: async (cmd) => {
+      calls.push(cmd)
+      return cmd === 'device_list' ? [{ kind: 'adb', id: 'stub', name: 'Stub' }] : { ok: true, session: {} }
+    },
+  }
+  for (const argv of [['run'], ['run', '--no-pretask'], ['timing']]) {
+    const { result } = await dispatchArgv([...argv, '--project', dir, '--entry', '启动', '--option', 'taskOpt=B'], { client, cwd: dir })
+    assert.equal(result.exitCode, 2, JSON.stringify(result))
+    assert.equal(result.error.code, 'OPTION_INVALID')
+  }
+  assert.deepEqual(calls, [])
+  assert.equal(fs.existsSync(mark), false)
+
+  const text = fs.readFileSync(path.join(dir, 'interface.json'), 'utf8')
+  fs.writeFileSync(path.join(dir, 'interface.json'), '{ 坏了')
+  const broken = await dispatchArgv(['run', '--project', dir, '--entry', '启动', '--option', 'taskOpt=a'], { client, cwd: dir })
+  assert.notEqual(broken.result.error.code, 'OPTION_INVALID', '接口文件读不出来不是选项写错')
+  fs.writeFileSync(path.join(dir, 'interface.json'), text)
+
+  await ensureSession(client, { project: dir })
+  calls.length = 0
+  const { result } = await dispatchArgv(['run', '--entry', '启动', '--option', 'taskOpt=B'], { client, cwd: dir })
+  assert.equal(result.exitCode, 2, JSON.stringify(result))
+  assert.equal(result.error.code, 'OPTION_INVALID')
+  assert.deepEqual(calls, [])
 })
