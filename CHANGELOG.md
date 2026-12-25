@@ -45,6 +45,10 @@ maafw-live 的重要更改记录。格式参考 [Keep a Changelog](https://keepa
   `DaemonCallError` 新增稳定错误码 `CALL_TIMEOUT_ALIVE` / `CALL_TIMEOUT_RESTARTED` / `DAEMON_EXIT` /
   `SEND_FAILED`，会话侧新增 `SESSION_TIMEOUT` / `SESSION_BUSY`；调用超时后先做 3s `ping` 探活，
   有应答只失败该次调用，无应答才硬杀重启。
+- **命令行参数写错一律退 2**：多余的位置参数、非数字的数值参数、空字符串不再被忽略或换成默认值与 0 后照样发到设备。
+  `scroll 0 -120` 这类负数参数可以直接写，不用加 `--`。
+  `--cmd` 里的 `screencap a.png` / `events 5` / `device adb` / `wait stable` 此前会丢参数或报错，现在与 REPL 一致；
+  `frame --out f.png` 会真的取帧。
 - **混版会话告警进入 JSON**：会话创建版本与当前 CLI 不一致时，human 提示保留，并在
   `CommandResult.warnings` 首位追加 `session-version-mismatch:` 前缀的稳定告警；不覆盖业务结果
   自身的 warnings，不改变 `data` / `exitCode` / `error`；旧 meta 缺少 `cliVersion` 时不虚构不一致。

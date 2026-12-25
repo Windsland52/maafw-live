@@ -44,3 +44,51 @@ export function parseOptionArgs(list: unknown): OptionArgs {
   }
   return out
 }
+
+/** 参数写错。命令里直接抛，dispatchArgv 收敛成 BAD_ARGUMENTS（退 2）+ 该命令的用法。 */
+export class UsageError extends Error {}
+
+/**
+ * 命令行上的一个数。给了但不是有限数就报错，不换成默认值：`--duration 1s` 静默按 300ms 滑、
+ * 空变量变成坐标 0，都会真的发到设备，而调用方看到的是成功。
+ */
+export function parseNumber(name: string, raw: unknown): number {
+  const n = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN
+  if (!Number.isFinite(n)) throw new UsageError(name + ' 必须是数字（收到 ' + JSON.stringify(raw ?? '') + '）')
+  return n
+}
+
+/** 选项里的非负数（时长、触点号、压力）；没给返回 undefined。 */
+export function numberOption(values: Record<string, unknown>, key: string): number | undefined {
+  if (values[key] === undefined) return undefined
+  const n = parseNumber('--' + key, values[key])
+  if (n < 0) throw new UsageError('--' + key + ' 不能是负数（收到 ' + String(values[key]) + '）')
+  return n
+}
+
+/** 整数：帧序号、边长、数量。0 往往另有含义（"没给"），所以缺省从 1 起。 */
+export function parseInteger(name: string, raw: unknown, min = 1): number {
+  const n = parseNumber(name, raw)
+  if (!Number.isSafeInteger(n) || n < min) {
+    throw new UsageError(name + ' 必须是' + (min === 1 ? '正整数' : '不小于 ' + min + ' 的整数') + '（收到 ' + JSON.stringify(raw) + '）')
+  }
+  return n
+}
+
+/** macOS 的 A 键码是 0。空项不能被 Number 转成 0，也不能丢掉后只发剩下的键。 */
+export function parseKeyCodes(raw: string | undefined): number[] {
+  return (raw ?? '').split(/[+,]/).map((part) => parseInteger('keys 键码', part, 0))
+}
+
+export function integerOption(values: Record<string, unknown>, key: string, min = 1): number | undefined {
+  return values[key] === undefined ? undefined : parseInteger('--' + key, values[key], min)
+}
+
+/** 逗号分隔的一组数，个数按 format（如 `x,y,w,h`）定；没给返回 undefined。 */
+export function numberList(name: string, raw: unknown, format: string): number[] | undefined {
+  if (raw === undefined) return undefined
+  const parts = String(raw).split(',')
+  const labels = format.split(',')
+  if (parts.length !== labels.length) throw new UsageError(name + ' 要写成 ' + format + '（收到 ' + JSON.stringify(raw) + '）')
+  return parts.map((part, i) => parseNumber(name + ' 的 ' + labels[i], part))
+}

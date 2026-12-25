@@ -122,6 +122,11 @@ export interface Command {
   /** 命令私有选项；全局选项由入口自动合并 */
   options?: ParseArgsOptionsConfig
   /**
+   * 最多接受几个位置参数，缺省 0。多出来的在分发时退 2：静默忽略会让 `screencap a.png`
+   * 看起来成功、图却落在别处。
+   */
+  maxPositionals?: number | ((ctx: CommandContext) => number)
+  /**
    * 需要会话态才能工作的命令（会话 daemon 才有帧流 / 事件环 / 在跑任务）。
    * `true` 整命令要；谓词形态按子命令分（frame get 要、frame status 不要；kf promote 要、
    * kf list 不要）。一次性形态下入口直接退 2 + 指向 `--session <name>` 的提示，

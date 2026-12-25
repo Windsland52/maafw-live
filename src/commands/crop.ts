@@ -18,16 +18,8 @@ import { defaultFramesDir, resolveFrame, type KfRecord } from '../runtime/keyfra
 import { EXIT, fail, type Command, type CommandResult } from '../protocol.js'
 import { seedObservation, tplCrop, withDaemon, type CropKfSource } from '../runtime/actions.js'
 import { describeSession, ensureSession, offlineResource, type SessionState } from '../runtime/session.js'
+import { integerOption, numberList, numberOption } from '../option-args.js'
 import { CONNECT_OPTIONS, daemonFail, argPath, sessionOptions } from './runtime.js'
-
-function nums(raw: string | undefined, count: number, what: string): number[] | undefined {
-  if (raw === undefined) return undefined
-  const v = raw.split(',').map((x) => Number(String(x).trim()))
-  if (v.length !== count || v.some((n) => !Number.isFinite(n))) {
-    throw new Error(what + ' 需要 ' + count + ' 个数字')
-  }
-  return v
-}
 
 /** 库里解析出来的帧 → daemon 的裁剪源（身份与路径；daemon 会复核 sha256 与像素尺寸）。 */
 function kfSourceOf(r: { record?: KfRecord; path?: string }): CropKfSource {
@@ -74,25 +66,13 @@ export const cropCommand: Command = {
 
   async run(ctx): Promise<CommandResult> {
     const o = sessionOptions(ctx)
-    let roi: number[] | undefined
-    let point: number[] | undefined
-    try {
-      roi = nums(typeof ctx.values.roi === 'string' ? ctx.values.roi : undefined, 4, '--roi')
-      point = nums(typeof ctx.values.point === 'string' ? ctx.values.point : undefined, 2, '--point')
-    } catch (e) {
-      return fail('BAD_ARGUMENTS', (e as Error).message, undefined, EXIT.USAGE)
-    }
+    const roi = numberList('--roi', ctx.values.roi, 'x,y,w,h')
+    const point = numberList('--point', ctx.values.point, 'x,y')
     if (!roi && !point) {
       return fail('BAD_ARGUMENTS', '给 --roi x,y,w,h（宽松框）或 --point x,y（自动外扩成宽松框）', undefined, EXIT.USAGE)
     }
-    const seq = typeof ctx.values.seq === 'string' ? Number(ctx.values.seq) : undefined
-    if (ctx.values.seq !== undefined && !Number.isFinite(seq)) {
-      return fail('BAD_ARGUMENTS', '--seq 必须是数字', undefined, EXIT.USAGE)
-    }
-    const pad = typeof ctx.values.pad === 'string' ? Number(ctx.values.pad) : undefined
-    if (pad !== undefined && !Number.isFinite(pad)) {
-      return fail('BAD_ARGUMENTS', '--pad 必须是数字（点→ROI 外扩半径，默认 24）', undefined, EXIT.USAGE)
-    }
+    const seq = integerOption(ctx.values, 'seq')
+    const pad = numberOption(ctx.values, 'pad')
     const out = argPath(ctx, typeof ctx.values.out === 'string' ? ctx.values.out : undefined)
 
     const fromKf = typeof ctx.values['from-kf'] === 'string' ? ctx.values['from-kf'] : undefined

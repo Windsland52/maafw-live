@@ -135,6 +135,8 @@ export const timingCommand: Command = {
     'allow-no-agent': { type: 'boolean' },
   },
 
+  maxPositionals: (ctx) => (ctx.values.entry === undefined ? 1 : 0),
+
   async run(ctx): Promise<CommandResult> {
     const o = sessionOptions(ctx)
     const entry = (typeof ctx.values.entry === 'string' ? ctx.values.entry : ctx.positionals[0]) ?? undefined

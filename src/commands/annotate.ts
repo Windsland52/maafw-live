@@ -13,6 +13,7 @@ import { defaultFramesDir, resolveFrame, type KfRecord } from '../runtime/keyfra
 import { EXIT, fail, type Command, type CommandResult } from '../protocol.js'
 import { annotate, seedObservation, withDaemon, type CropKfSource } from '../runtime/actions.js'
 import { describeSession, ensureSession, offlineResource, type SessionState } from '../runtime/session.js'
+import { integerOption, numberList, numberOption } from '../option-args.js'
 import { CONNECT_OPTIONS, daemonFail, argPath, sessionOptions } from './runtime.js'
 
 export const annotateCommand: Command = {
@@ -41,29 +42,15 @@ export const annotateCommand: Command = {
 
   async run(ctx): Promise<CommandResult> {
     const o = sessionOptions(ctx)
-    const seq = typeof ctx.values.seq === 'string' ? Number(ctx.values.seq) : undefined
-    if (ctx.values.seq !== undefined && !Number.isFinite(seq)) {
-      return fail('BAD_ARGUMENTS', '--seq 必须是数字', undefined, EXIT.USAGE)
-    }
+    const seq = integerOption(ctx.values, 'seq')
     const out = argPath(ctx, typeof ctx.values.out === 'string' ? ctx.values.out : undefined)
-    const roi = typeof ctx.values.roi === 'string'
-      ? ctx.values.roi.split(',').map((x) => Number(String(x).trim()))
-      : undefined
-    if (roi && (roi.length !== 4 || roi.some((n) => !Number.isFinite(n)))) {
-      return fail('BAD_ARGUMENTS', '--roi 需要 4 个数字：x,y,w,h（控制器分辨率坐标）', undefined, EXIT.USAGE)
-    }
+    const roi = numberList('--roi', ctx.values.roi, 'x,y,w,h')
     /* 上限/阈值必须**显式拒绝**非法值，不能靠 daemon 的 `> 0` 守卫悄悄换回默认——
      * `--som-limit 0` 被静默当成 30 时，调用方以为"不限量"，拿到的是截断表。 */
-    const somLimitRaw = ctx.values['som-limit']
-    const somLimit = typeof somLimitRaw === 'string' ? Number(somLimitRaw) : undefined
-    if (somLimitRaw !== undefined && (!Number.isFinite(somLimit) || somLimit! <= 0)) {
-      return fail('BAD_ARGUMENTS', '--som-limit 必须是正整数（收到 ' + JSON.stringify(somLimitRaw) + '）'
-        + '；0 不等于"不限量"', undefined, EXIT.USAGE)
-    }
-    const ratioRaw = ctx.values['som-max-area-ratio']
-    const ratio = typeof ratioRaw === 'string' ? Number(ratioRaw) : undefined
-    if (ratioRaw !== undefined && (!Number.isFinite(ratio) || ratio! <= 0 || ratio! >= 1)) {
-      return fail('BAD_ARGUMENTS', '--som-max-area-ratio 要在 (0,1) 之间（画面面积比，收到 ' + JSON.stringify(ratioRaw) + '）'
+    const somLimit = integerOption(ctx.values, 'som-limit')
+    const ratio = numberOption(ctx.values, 'som-max-area-ratio')
+    if (ratio !== undefined && (ratio <= 0 || ratio >= 1)) {
+      return fail('BAD_ARGUMENTS', '--som-max-area-ratio 要在 (0,1) 之间（画面面积比，收到 ' + ratio + '）'
         + '；0 不等于"关闭剔除"', undefined, EXIT.USAGE)
     }
     const fromKf = typeof ctx.values['from-kf'] === 'string' ? ctx.values['from-kf'] : undefined

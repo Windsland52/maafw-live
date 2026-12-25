@@ -21,6 +21,7 @@ export const kfCommand: Command = {
     '       maafw-live kf list [--dir <frames>]      （离线，不需要设备）\n' +
     '       maafw-live kf resolve <kf:...> [--dir <frames>]   （离线）',
   options: { ...CONNECT_OPTIONS, note: { type: 'string' }, dir: { type: 'string' }, latest: { type: 'boolean' } },
+  maxPositionals: (ctx) => (ctx.positionals[0] === 'promote' ? Infinity : ctx.positionals[0] === 'resolve' ? 2 : 1),
   /* promote 要的是"捕获帧的那个 daemon 会话"：一次性进程 seq=0 恒失败
    *（P0-3 L4）。list/resolve/status 离线或边界语义可用，不拦。 */
   requiresSession: (ctx) => ctx.positionals[0] === 'promote',
@@ -112,7 +113,7 @@ export const kfCommand: Command = {
         }
         if (nums.length === 1) args = { seq: nums[0] }
         else args = { seqs: nums }
-      } else if (seqToks[0] === 'latest' || ctx.values.latest === true) {
+      } else if (seqToks.length ? seqToks[0] === 'latest' : ctx.values.latest === true) {
         args = { latest: true }
       }
       if (typeof ctx.values.note === 'string') args.note = ctx.values.note

@@ -26,6 +26,7 @@ import {
   aggregate, DEFAULT_GAP, fromOffsets, sampleOf,
   type CandidateSet, type CompareItem, type FrameSize, type Offset,
 } from '../runtime/roi-compare.js'
+import { numberList, numberOption } from '../option-args.js'
 import { daemonFail, argPath } from './runtime.js'
 
 const fmt = (n: number | null): string => (n === null ? '（无得分）' : String(Math.round(n * 1000) / 1000))
@@ -71,19 +72,14 @@ export const roiCheckCommand: Command = {
       return fail('BAD_ARGUMENTS', '缺 --resource-dir：模板与 OCR 模型都要靠它加载，不给只会得到零例数（看不出病因）',
         '模板路径按资源目录的相对路径给，如 CritterCrash/P40/Leaders_30027.png', EXIT.USAGE)
     }
-    const roiRaw = typeof ctx.values.roi === 'string' ? ctx.values.roi : undefined
-    const roi = roiRaw ? roiRaw.split(',').map((x) => Number(String(x).trim())) : undefined
-    if (!roi || roi.length !== 4 || roi.some((n) => !Number.isFinite(n))) {
-      return fail('BAD_ARGUMENTS', '--roi 需要 4 个数字：x,y,w,h（按 --image 的像素坐标给）', undefined, EXIT.USAGE)
-    }
-    const pitchRaw = typeof ctx.values.pitch === 'string' ? ctx.values.pitch : undefined
-    const pitch = pitchRaw !== undefined ? Number(pitchRaw) : undefined
-    if (pitchRaw !== undefined && (!Number.isFinite(pitch) || pitch! <= 0)) {
+    const roi = numberList('--roi', ctx.values.roi, 'x,y,w,h')
+    if (!roi) return fail('BAD_ARGUMENTS', '缺 --roi x,y,w,h（按 --image 的像素坐标给）', undefined, EXIT.USAGE)
+    const pitch = numberOption(ctx.values, 'pitch')
+    if (pitch === 0) {
       return fail('BAD_ARGUMENTS', '--pitch 必须是正数（周期像素；缺省不做对照，不按 roi 推测周期）', undefined, EXIT.USAGE)
     }
-    const thrRaw = typeof ctx.values.threshold === 'string' ? ctx.values.threshold : undefined
-    const threshold = thrRaw !== undefined ? Number(thrRaw) : undefined
-    if (thrRaw !== undefined && (!Number.isFinite(threshold) || threshold! < 0 || threshold! > 1)) {
+    const threshold = numberOption(ctx.values, 'threshold')
+    if (threshold !== undefined && threshold > 1) {
       return fail('BAD_ARGUMENTS', '--threshold 要在 [0,1]（TemplateMatch 的置信度门槛；缺省只报分数不下结论）',
         undefined, EXIT.USAGE)
     }

@@ -7,6 +7,7 @@
 import { EXIT, fail, type Command, type CommandResult } from '../protocol.js'
 import { colorProbe, seedObservation, withDaemon } from '../runtime/actions.js'
 import { describeSession, ensureSession } from '../runtime/session.js'
+import { integerOption, numberList } from '../option-args.js'
 import { CONNECT_OPTIONS, daemonFail, sessionOptions } from './runtime.js'
 
 export const colorCommand: Command = {
@@ -22,16 +23,8 @@ export const colorCommand: Command = {
       return fail('BAD_ARGUMENTS', '要设备才能探色：给 --project <dir>（推荐）或 --kind win32|adb|gamepad',
         '多步操作用 maafw-live repl（连接一次后连续观测）', EXIT.USAGE)
     }
-    const roi = typeof ctx.values.roi === 'string'
-      ? ctx.values.roi.split(',').map((x) => Number(String(x).trim()))
-      : undefined
-    if (roi && (roi.length !== 4 || roi.some((n) => !Number.isFinite(n)))) {
-      return fail('BAD_ARGUMENTS', '--roi 需要 4 个数字：x,y,w,h（控制器分辨率坐标，与 pipeline 的 roi 同空间）', undefined, EXIT.USAGE)
-    }
-    const seq = typeof ctx.values.seq === 'string' ? Number(ctx.values.seq) : undefined
-    if (ctx.values.seq !== undefined && !Number.isFinite(seq)) {
-      return fail('BAD_ARGUMENTS', '--seq 必须是数字', undefined, EXIT.USAGE)
-    }
+    const roi = numberList('--roi', ctx.values.roi, 'x,y,w,h')
+    const seq = integerOption(ctx.values, 'seq')
     try {
       return await withDaemon(ctx, async (client) => {
         const s = await ensureSession(client, o)

@@ -14,6 +14,7 @@
 import { EXIT, fail, type Command, type CommandResult } from '../protocol.js'
 import { screencapProbe, withDaemon } from '../runtime/actions.js'
 import { describeSession, ensureSession, type SessionOptions } from '../runtime/session.js'
+import { numberOption } from '../option-args.js'
 import { CONNECT_OPTIONS, daemonFail, sessionOptions } from './runtime.js'
 
 const needSession = (o: SessionOptions, ctx?: { client?: unknown }) =>
@@ -34,7 +35,7 @@ export const screencapProbeCommand: Command = {
     const o = sessionOptions(ctx)
     const miss = needSession(o, ctx)
     if (miss) return miss
-    const interval = ctx.values.interval !== undefined ? Number(ctx.values.interval) : 3000
+    const interval = numberOption(ctx.values, 'interval') ?? 3000
     const occluded = ctx.values.occluded === true
     try {
       return await withDaemon(ctx, async (client) => {
