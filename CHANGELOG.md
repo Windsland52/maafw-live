@@ -71,6 +71,7 @@ maafw-live 的重要更改记录。格式参考 [Keep a Changelog](https://keepa
   返回 `RUN_BUSY`，不和旧动作抢设备。任务自己停的记 `stopReason:"cancelled"`，不误报成超时。
 - `timing` 与 `run` 共用同一份项目装配：任务不支持当前控制器时拒绝，装配告警进 `warnings`。
 - IPC 提前断开时立即报告结果未知。关闭会话先请求退出，强制回收前核对进程身份，失败时保留记录。
+- 带 agent 的任务后重新 `connect` 会先停流并报告 `streamStopped`，再收 agent、销毁旧控制器，避免下次运行或断开时崩溃。
 
 ## [0.4.0] - 2026-11-14
 
