@@ -434,9 +434,12 @@ export function loadInterface(dir: string): LoadedInterface {
         const fname = f ? str(f.name) : undefined
         if (!f || !fname) continue
         const pwd = f.password === true
+        /* 空串是合法的文本默认值（"不填"），不能走 str()：丢掉它会让整条模板因占位缺值被跳过。
+         * int / bool 的空串转不了型，仍当没有默认值 */
+        const def = f.pipeline_type === 'int' || f.pipeline_type === 'bool' ? str(f.default) : f.default
         inputs.push({
           name: fname,
-          ...(str(f.default) !== undefined && !pwd ? { default: str(f.default) } : {}),
+          ...(typeof def === 'string' && !pwd ? { default: def } : {}),
           ...(str(f.pipeline_type) !== undefined ? { pipelineType: str(f.pipeline_type) } : {}),
           ...(str(f.verify) !== undefined ? { verify: str(f.verify) } : {}),
           ...(pwd ? { password: true } : {}),
