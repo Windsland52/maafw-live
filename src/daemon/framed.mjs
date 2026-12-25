@@ -466,18 +466,19 @@ async function cmdConnect(args) {
   /* 先摘下再收：收 agent 要一会儿，这期间来的命令不能再用旧控制器 */
   const { ctrl: old } = S
   S.ctrl = null
-  /* 上一轮 run 的 agent 还挂在旧控制器上：控制器先没了，之后收它会段错误 */
-  await cleanupAgents()
-  if (old) { try { old.destroy() } catch (e) { /* ignore */ } }
-  /* 旧控制器已销毁：分辨率缓存不能留到下一次连接——连接失败时它会是上一台的尺寸，
+  /* 旧控制器已摘下：分辨率缓存不能留到下一次连接——连接失败时它会是上一台的尺寸，
    * 让 spaceCheck / stream_status 把旧空间当成当前空间。 */
   S.fullW = 0; S.fullH = 0
   /* 控制器重建 = 旧流失效：显式停掉并在回执里说明（`streamStopped`），别让调用方以为流还在跑。
    * 曾经的行为是"tick 撞到空控制器后静默死掉、S.stream 仍为 true"，于是重连后的 stream_start 被
    * "已启动"挡回去，表现为一帧都不来（实测：seq 卡死，而 screencap 正常）。 */
   const streamStopped = S.stream === true
-  if (S.stream) await cmdStreamStop()
+  if (streamStopped) await cmdStreamStop()
   S.session = null
+  /* 等 agent 之前先记下并停止旧流，避免 tick 自行关流后回执漏报 streamStopped。
+   * 上一轮 run 的 agent 还挂在旧控制器上，销毁控制器前必须先收掉它。 */
+  await cleanupAgents()
+  if (old) { try { old.destroy() } catch (e) { /* ignore */ } }
   let ctrl = null
   let session = null
   const warns = []
