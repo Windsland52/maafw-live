@@ -75,6 +75,11 @@ export function parseInteger(name: string, raw: unknown, min = 1): number {
   return n
 }
 
+/** macOS 的 A 键码是 0。空项不能被 Number 转成 0，也不能丢掉后只发剩下的键。 */
+export function parseKeyCodes(raw: string | undefined): number[] {
+  return (raw ?? '').split(/[+,]/).map((part) => parseInteger('keys 键码', part, 0))
+}
+
 export function integerOption(values: Record<string, unknown>, key: string, min = 1): number | undefined {
   return values[key] === undefined ? undefined : parseInteger('--' + key, values[key], min)
 }

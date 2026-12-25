@@ -40,7 +40,7 @@ const EXEC_HEADS = new Set([
 ])
 import { CONNECT_OPTIONS, sessionOptions } from './runtime.js'
 import { dispatchArgv, planDispatch, sessionAccessOf } from './dispatch.js'
-import { numberList, parseInteger, parseNumber, parseOptionArgs } from '../option-args.js'
+import { numberList, parseInteger, parseKeyCodes, parseNumber, parseOptionArgs } from '../option-args.js'
 import { cliPackage } from '../pkg.js'
 import { sessionVersionWarning } from '../runtime/session-forward.js'
 import {
@@ -832,15 +832,14 @@ async function runReplLine(line: string, rt: ReplRuntime): Promise<ReplStep> {
               out(short(await act.input(client, { kind: 'touch_up' })))
               break
             case 'key': {
-              const a = nums(tokens, 1, 1)
-              if (!a || !Number.isInteger(a[0]) || a[0] <= 0) { out('用法：key <code>（Android KeyEvent 码：3=Home、4=返回）'); break }
-              out(short(await act.input(client, { kind: 'key', code: a[0] })))
+              if (tokens.length !== 2) { out('用法：key <code>（Android KeyEvent 码：3=Home、4=返回）'); break }
+              const code = parseInteger('code', tokens[1], 0)
+              out(short(await act.input(client, { kind: 'key', code })))
               break
             }
             case 'keys': {
-              /* 有一个不是正整数就整条不发：只发剩下的会变成另一个组合键 */
-              const codes = String(tokens[1] ?? '').split(/[+,]/).map((s) => Number(s.trim()))
-              if (codes.some((n) => !Number.isInteger(n) || n <= 0)) { out('用法：keys <code[,code+...]>（至少一个正整数键码，如 17,67）'); break }
+              if (tokens.length !== 2) { out('用法：keys <code[,code+...]>（如 17,67）'); break }
+              const codes = parseKeyCodes(tokens[1])
               out(short(await act.input(client, { kind: 'keys', codes })))
               break
             }

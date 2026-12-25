@@ -74,9 +74,15 @@ test('REPL 输入校验：空参/非数字只报用法且零请求，合法参�
   assert.deepEqual([scrolls[0].dx, scrolls[0].dy], [0, -120])
 })
 
+test('REPL 允许显式键码 0，拒绝空项和多余参数', async () => {
+  const { requests } = await runRepl(['key 0', 'keys 55,0', 'keys 55+', 'keys ,0', 'key 0 1', 'keys 55 0', 'quit'])
+  const inputs = requests.filter(r => r.cmd === 'input')
+  assert.deepEqual(inputs.map(r => r.codes ?? r.code), [0, [55, 0]])
+})
+
 test('REPL 输入校验：keys 全非法时不发请求；非法 --duration 也不发', async () => {
   const { out, requests } = await runRepl([
-    'keys',                       // 空参：至少一个正整数键码
+    'keys',                       // 空参：至少一个键码
     'key -3',                     // 键码没有负数
     'keys xyz',                   // 非数字
     'keys 17,abc',                // 有一个写错就整条不发

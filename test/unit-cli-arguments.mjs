@@ -67,6 +67,15 @@ test('负数是位置参数，不是短选项', async () => {
   assert.equal(calls.length, 0)
 })
 
+test('macOS 的键码 0 可以单独或作为组合键下发', async () => {
+  for (const [cmd, raw, expected] of [['key', '0', 0], ['keys', '55+0', [55, 0]]]) {
+    const { result, calls } = await send([cmd, raw, '--kind', 'macos', '--target', 'stub'])
+    assert.equal(result.exitCode, 0, JSON.stringify(result.error))
+    const input = calls.find(c => c.cmd === 'input')
+    assert.deepEqual(input.codes ?? input.code, expected)
+  }
+})
+
 test('写错的数字和多余的位置参数一律退 2，不下发任何请求', async () => {
   for (const [argv, name] of [
     [['swipe', '1', '2', '3', '4', '--duration', '1s'], /--duration/],
@@ -74,7 +83,9 @@ test('写错的数字和多余的位置参数一律退 2，不下发任何请求
     [['press', '1', '2', '--duration='], /--duration/],
     [['press', '1', '2', '--duration=-1'], /--duration/],
     [['key', ''], /code 必须是数字/],
-    [['key', '-3'], /code 必须是正整数/],
+    [['key', '-3'], /code 必须是不小于 0 的整数/],
+    [['keys', '55,'], /keys 键码/],
+    [['keys', '55+ +0'], /keys 键码/],
     [['dbclick', '1', '2', '--gap', 'x'], /--gap/],
     [['click', '1', '2', '--pressure', 'x'], /--pressure/],
     [['connect', '--kind', 'adb', '--short-side', 'abc'], /--short-side/],

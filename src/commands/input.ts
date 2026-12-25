@@ -7,7 +7,7 @@
 import { EXIT, fail, type Command, type CommandContext, type CommandResult } from '../protocol.js'
 import { input, withDaemon } from '../runtime/actions.js'
 import { describeSession, ensureSession, type SessionOptions } from '../runtime/session.js'
-import { integerOption, numberList, numberOption, parseNumber, UsageError } from '../option-args.js'
+import { integerOption, numberList, numberOption, parseInteger, parseKeyCodes, parseNumber, UsageError } from '../option-args.js'
 import { CONNECT_OPTIONS, daemonFail, sessionOptions } from './runtime.js'
 
 function needSession(o: SessionOptions, ctx?: CommandContext): CommandResult | null {
@@ -21,7 +21,7 @@ function needSession(o: SessionOptions, ctx?: CommandContext): CommandResult | n
   return null
 }
 
-/** 位置参数里的坐标 / 键码。个数或数字不对就退 2：这一步放过去就是设备上一次真实输入。 */
+/** 位置参数里的坐标。个数或数字不对就退 2：这一步放过去就是设备上一次真实输入。 */
 function numbers(ctx: CommandContext, names: string[]): number[] {
   const { positionals } = ctx
   if (positionals.length !== names.length) throw new UsageError('需要 ' + names.length + ' 个数字：' + names.map((n) => '<' + n + '>').join(' '))
@@ -159,8 +159,7 @@ export const keyCommand: Command = {
     const o = sessionOptions(ctx)
     const miss = needSession(o, ctx)
     if (miss) return miss
-    const [code] = numbers(ctx, ['code'])
-    if (!Number.isInteger(code) || code <= 0) throw new UsageError('code 必须是正整数键码：' + code)
+    const code = parseInteger('code', ctx.positionals[0], 0)
     return inject(ctx, o, { kind: 'key', code }, (r) => ['已按键 ' + code + '，' + String(r.ms) + 'ms'])
   },
 }
@@ -176,11 +175,7 @@ export const keysCommand: Command = {
     const o = sessionOptions(ctx)
     const miss = needSession(o, ctx)
     if (miss) return miss
-    const raw = String(ctx.positionals[0] ?? '')
-    const codes = raw.split(/[+,]/).map((s) => Number(s.trim()))
-    if (!codes.length || codes.some(n => !Number.isInteger(n) || n <= 0)) {
-      return fail('BAD_ARGUMENTS', '用法：maafw-live keys <code[,code+...]>（至少一个正整数键码）', undefined, EXIT.USAGE)
-    }
+    const codes = parseKeyCodes(ctx.positionals[0])
     return inject(
       ctx,
       o,
