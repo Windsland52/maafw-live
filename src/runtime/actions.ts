@@ -351,6 +351,7 @@ export type ProjectRunPrep =
  */
 export function prepareProjectRun(input: ProjectRunInput): ProjectRunPrep {
   const { project, entry } = input
+  if (project.error) return { ok: false, code: 'PLAN_FAILED', error: project.error, warns: [] }
   const { loaded } = project
   const warns: string[] = []
   const paths = project.resource?.paths ?? []
@@ -358,7 +359,7 @@ export function prepareProjectRun(input: ProjectRunInput): ProjectRunPrep {
     return {
       ok: false,
       code: 'RESOURCE_NOT_FOUND',
-      error: '项目里没有解析出资源路径：检查 interface.json 的 resource[] 声明',
+      error: project.resource?.error ?? '项目里没有解析出资源路径：检查 interface.json 的 resource[] 声明',
       warns,
     }
   }
