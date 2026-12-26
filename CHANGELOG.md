@@ -5,8 +5,13 @@ maafw-live 的重要更改记录。格式参考 [Keep a Changelog](https://keepa
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-26
+
 ### 新增
 
+- **agent 子进程输出落盘**：每个 agent 的 stdout / stderr 写入 `<runDir>/runs/agent-<时间>-<序号>-<identifier>.log`
+  （权限 0600），桥接回执的 `record.agent.logs` 列出日志路径，启动失败错误里也带路径；清理时先收齐子进程
+  输出再关日志，最多各等 200ms / 2s。未传 runDir 时不写日志，写入失败不影响 agent 桥接。
 - **会话运行期停止与观测**：命名会话的 `SessionServer` 改为每条请求独立 socket / 请求 id / 输出缓冲 /
   完成状态，按解析后的命令与参数分 `exclusive` / `control` / `observe`。长 run 未结束时 `stop`
   走独立控制通道直达 daemon 的 `run_stop`；`frame status`、已有缓存的 `frame get`、无 `--watch` 的
@@ -869,7 +874,8 @@ maafw-live 的重要更改记录。格式参考 [Keep a Changelog](https://keepa
 - 本地工作区文档移出 `docs/`（根目录 `roadmap.local.md`，入 `.gitignore`）：`files` 白名单目录
   会压过 ignore 规则，留在 `docs/` 内会进 npm 包
 
-[Unreleased]: https://github.com/Windsland52/maafw-live/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/Windsland52/maafw-live/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/Windsland52/maafw-live/releases/tag/v0.5.0
 [0.4.0]: https://github.com/Windsland52/maafw-live/releases/tag/v0.4.0
 [0.3.0]: https://github.com/Windsland52/maafw-live/releases/tag/v0.3.0
 [0.2.0]: https://github.com/Windsland52/maafw-live/releases/tag/v0.2.0
