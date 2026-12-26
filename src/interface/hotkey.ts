@@ -114,8 +114,10 @@ export function splitHotkeyCombo(value: string): { primary: string; modifiers: s
 /**
  * 把一个 hotkey 字段解析成四种占位符的取值。
  *
- * 缺修饰键不是错（单键 "E" 本来就没有修饰键），补 0 = 无按键；**主键查不到是错**——
- * 写个 0 进去等于"按了空键"，任务会静默点不动。
+ * 单键 "E" 本来就没有修饰键：只产出 `{名称}` / `{名称}.primary`，**不补 0**。
+ * PI v2.12.1 起引用缺失的修饰键要报错——模板里用了 `{名称}.modifier1` 却没按修饰键，
+ * 由替换层按"占位没有取值"整条放弃并告警（补 0 会变成"按了空键"的静默错）。
+ * 主键或已给出的修饰键查不到同样是错。
  */
 export function resolveHotkeyTokens(
   fieldName: string,
@@ -128,24 +130,21 @@ export function resolveHotkeyTokens(
   if (code === undefined) {
     return { tokens: {}, error: '主键 ' + primary + ' 不在该控制器的键码表里（' + raw + '）' }
   }
-  const mod = (name: string | undefined): number => {
-    if (!name) return 0
+  if (modifiers.length > 2) return { tokens: {}, error: '修饰键超过 2 个（' + raw + '）' }
+  const mod = (name: string): number => {
     const c = table[normalizeKey(name)]
-    /* 修饰键查不到也按"无"处理会让组合键变成单键——那是静默错，直接报错 */
+    /* 修饰键查不到按"无"处理会让组合键变成单键——那是静默错，直接报错 */
     if (c === undefined) throw new Error('修饰键 ' + name + ' 不在该控制器的键码表里（' + raw + '）')
     return c
   }
   try {
-    const m1 = mod(modifiers[0])
-    const m2 = mod(modifiers[1])
-    return {
-      tokens: {
-        [fieldName]: code,
-        [fieldName + '.primary']: code,
-        [fieldName + '.modifier1']: m1,
-        [fieldName + '.modifier2']: m2,
-      },
+    const tokens: Record<string, number> = {
+      [fieldName]: code,
+      [fieldName + '.primary']: code,
     }
+    if (modifiers[0]) tokens[fieldName + '.modifier1'] = mod(modifiers[0])
+    if (modifiers[1]) tokens[fieldName + '.modifier2'] = mod(modifiers[1])
+    return { tokens }
   } catch (e) {
     return { tokens: {}, error: String((e as Error).message || e) }
   }

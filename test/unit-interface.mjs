@@ -361,6 +361,41 @@ test('hotkey：按控制器 type 解析成整数键码，四个占位符都可�
   assert.deepEqual(flat(r.override).Node, { key: 0x41, modifier: 0x11, both: 0x41 }, '"Ctrl+A"：末段主键，前段修饰键')
 })
 
+test('hotkey：PI v2.12.1 规范写法 {名称}.primary（后缀在花括号外）与旧写法都解析成整数', () => {
+  const loaded = mkLoaded({
+    controllers: [{ name: 'C1', type: 'Win32' }],
+    options: {
+      hk: {
+        name: 'hk', type: 'hotkey', cases: [],
+        pipelineOverride: {
+          Node: { key: '{热键}.primary', modifier: '{热键}.modifier1', both: '{热键}' },
+        },
+        hotkeys: [{ name: '热键', default: 'Ctrl+A' }],
+      },
+    },
+    globalOption: ['hk'],
+  })
+  const r = computePipelineOverride({ loaded, controllerName: 'C1', resourceName: null, taskName: null })
+  assert.deepEqual(flat(r.override).Node, { key: 0x41, modifier: 0x11, both: 0x41 })
+})
+
+test('hotkey：单键模板引用缺失的修饰键 → 整条覆盖放弃并告警（不补 0 静默按空键）', () => {
+  const loaded = mkLoaded({
+    controllers: [{ name: 'C1', type: 'Win32' }],
+    options: {
+      hk: {
+        name: 'hk', type: 'hotkey', cases: [],
+        pipelineOverride: { Node: { key: '{热键}.primary', modifier: '{热键}.modifier1' } },
+        hotkeys: [{ name: '热键', default: 'E' }],
+      },
+    },
+    globalOption: ['hk'],
+  })
+  const r = computePipelineOverride({ loaded, controllerName: 'C1', resourceName: null, taskName: null })
+  assert.equal(flat(r.override).Node, undefined)
+  assert.ok(r.warns.some((w) => w.includes('热键.modifier1') && w.includes('没有取值')), JSON.stringify(r.warns))
+})
+
 test('hotkey：控制器类型没有键码表（Gamepad）→ 跳过而不是按 Win32 猜', () => {
   const loaded = mkLoaded({
     controllers: [{ name: 'C1', type: 'Gamepad' }],

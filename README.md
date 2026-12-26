@@ -292,7 +292,7 @@ node scripts/accept-emulator.mjs --target 127.0.0.1:16384   # 契约验收（需
 
 | 依赖 | 用途 |
 | --- | --- |
-| `@maaxyz/maa-node` | 官方 Node 绑定：设备连接、截图、识别、输入。原生能力全走它，不走旁路 |
+| `@maaxyz/maa-node` | 官方 Node 绑定（6.1.0-rc.1）：设备连接、截图、识别、输入。原生能力全走它，不走旁路 |
 
 interface.json 的解析与控制器规划内建在 `src/interface/`（无外部依赖）。
 
@@ -303,7 +303,7 @@ interface.json 的解析与控制器规划内建在 `src/interface/`（无外部
 离线可用、不需要设备；契约与验收用例在
 [`docs/keyframe-retention-contract-v0.md`](docs/keyframe-retention-contract-v0.md)）、PI v2 解析补齐
 （import 合并、pipeline_override 四级链、preset 默认值）、**agent 完整桥接**（run 时 spawn agent
-子进程并经 `maa.Client` 接入；注意 maa-node 与 agent 侧 maa 库须同版本，协议握手要求）、
+子进程并经 `maa.Client` 接入；注意 agent 侧 maa 库须同为 MaaFW 6.x（MaaAgent 协议 v9，5.x 会被握手拒绝））、
 变化检测双阈值（分块亮度差 + 事件携带变化区域 bbox、阈值校准命令）、输入原语补齐、探色、
 节点级单测（reco `--act`）、模板裁剪（crop，位置优先判据 + 跨帧验证）、轻量 SoM（annotate）与
 timing 反推（节点时长 + 动作后稳定时间 → delay/timeout 建议，`--runs n` 取分布：P95 × 余量，失败 run 不计入建议）。

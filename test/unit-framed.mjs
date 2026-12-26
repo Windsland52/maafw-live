@@ -10,12 +10,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import zlib from 'node:zlib'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { __test } from '../src/daemon/framed.mjs'
 
 const { pngDecode, pngEncodeRGB, pngHeaderSize, downscale, blockAnalyze, hashDist,
   regionOfBlocks, tightenBounds, tightenBoundsByEdges, cropRgb, connComponents, edgeDensityBoxes, pickBalancedCandidates, pickNodeName,
   pickRecoBox, pickActionBox, anchorFromCacheDedup, checkExpect, blockHash, hashStr,
-  l0EvictToBudget, readRoi, S } = __test
+  l0EvictToBudget, readRoi, S, buildResource, nodeLifecycleOf, isNextListStarting } = __test
 
 /* ── 构图工具：所有用例的图像都在这里造，像素级可控 ── */
 /** 纯色图 */
@@ -637,4 +640,40 @@ test('checkExpect：不设守卫放行；seq/hash 同放行；异则拒发并带
   const empty = checkExpect(null, 42, undefined)
   assert.equal(empty.ok, false)
   assert.match(empty.error, /取不到当前帧/)
+})
+
+/* ────────────────────── maa-node 6.x 兼容：通知归类 / Cancelled / 资源加载终态 ────────────────────── */
+test('6.x 通知归类：NextList.* 带 node_id 也不是节点生命周期', () => {
+  assert.equal(nodeLifecycleOf('Node.PipelineNode.Starting'), 'Starting')
+  assert.equal(nodeLifecycleOf('Node.RecognitionNode.Cancelled'), 'Cancelled')
+  assert.equal(nodeLifecycleOf('Node.ActionNode.Failed'), 'Failed')
+  assert.equal(nodeLifecycleOf('PipelineNode.Succeeded'), 'Succeeded', '5.x 无 Node. 前缀的旧消息形态也认')
+
+  const nextList = { msg: 'Node.NextList.Starting', node_id: 300000001, list_id: 1, round: 1, list_type: 'next', name: 'Entry', list: [] }
+  assert.equal(nodeLifecycleOf(nextList.msg), null, '6.x NextList 带 node_id，不能当 PipelineNode 记')
+  assert.equal(isNextListStarting(nextList.msg), true)
+  assert.equal(isNextListStarting('Node.NextList.Succeeded'), false, '终态消息不重复收候选')
+  assert.equal(isNextListStarting('Node.NextList.Failed'), false)
+  assert.equal(isNextListStarting('Node.NextList.Cancelled'), false)
+  for (const m of ['Tasker.Task.Succeeded', 'Node.Recognition.Succeeded', 'Node.Action.Failed', 'Node.NextList.Succeeded']) {
+    assert.equal(nodeLifecycleOf(m), null, m + ' 不是节点记录的生命周期消息')
+  }
+})
+
+test('6.x 资源加载失败：wait 正常 resolve 但 status=4000 也要拒绝并带明细', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'maafw-badres-'))
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ } })
+  fs.mkdirSync(path.join(dir, 'pipeline'))
+  fs.writeFileSync(path.join(dir, 'pipeline', 'bad.json'), '{"BadNode": { not json')
+
+  await assert.rejects(() => buildResource([dir]), (e) => {
+    assert.match(String(e.message), /资源链加载失败/)
+    assert.match(String(e.message), /第 1\/1 段/)
+    assert.match(String(e.message), /json_read_failed/)
+    assert.match(String(e.message), /bad\.json/)
+    assert.match(String(e.message), /MaaFramework v?6\.1\.0-rc\.1/)
+    assert.equal(e.code, 'RESOURCE_LOAD')
+    assert.ok(Array.isArray(e.errors) && e.errors.length > 0, '详情错误数组要透出')
+    return true
+  })
 })

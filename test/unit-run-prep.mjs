@@ -15,6 +15,8 @@ import { ensureSession } from '../lib/runtime/session.js'
 import { loadInterface } from '../lib/interface/load.js'
 import { resolveResourcePaths } from '../lib/interface/plan.js'
 import { prepareProjectRun } from '../lib/runtime/actions.js'
+import { maaNodeVersion } from '../lib/pkg.js'
+import { userDataDir } from '../lib/runtime/pi-env.js'
 
 function writeProject() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'maafw-run-prep-'))
@@ -146,7 +148,7 @@ test('--option 按次取值进链：CLI 值压过 default_case', (t) => {
   assert.equal(prep.args.override.at(-1).Node.task, 'b', 'default_case 是 a，CLI 给 b 应生效（taskOpt 层在数组尾）')
 })
 
-test('agent 子进程环境：PI_* 按当前选择生成，且不编 5.14.2 里没有的 PI_USER_DATA_DIR', (t) => {
+test('agent 子进程环境：PI_* 按当前选择生成，含 PI_USER_DATA_DIR 与当前 maa-node 实际版本', (t) => {
   const dir = writeProject()
   t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }) } catch { /* ignore */ } })
   const prep = prepareProjectRun({ project: projectOf(dir), entry: '启动' })
@@ -154,12 +156,15 @@ test('agent 子进程环境：PI_* 按当前选择生成，且不编 5.14.2 里�
   if (!prep.ok) return
   const env = prep.args.agentEnv
   assert.equal(env.PI_CLIENT_NAME, 'maafw-live')
-  assert.equal(env.PI_INTERFACE_VERSION, 'v2.7.0', '兑现到哪一档就报哪一档：v2.6 hash 校验 + v2.7 pretask 均已落地')
+  assert.equal(env.PI_INTERFACE_VERSION, 'v2.11.0', '兑现到哪一档就报哪一档：v2.11 起注入 PI_USER_DATA_DIR')
   assert.equal(env.PI_VERSION, '1.2.3', '顶层 version 是项目版本，不是 interface_version=2')
   assert.equal(JSON.parse(env.PI_CONTROLLER).name, 'C1', 'PI_CONTROLLER 是被选中那条的完整对象')
   assert.equal(JSON.parse(env.PI_RESOURCE).name, 'R1')
-  assert.ok(!('PI_USER_DATA_DIR' in env), 'PI_USER_DATA_DIR 要 MaaFW 5.15.0+，本仓锁 5.14.2')
-  assert.match(env.PI_CLIENT_MAAFW_VERSION, /^5\./, 'PI_CLIENT_MAAFW_VERSION 报实际加载的 maa-node 版本')
+  assert.equal(env.PI_USER_DATA_DIR, userDataDir(), 'v2.11.0 起注入 PI_USER_DATA_DIR')
+  assert.ok(path.isAbsolute(env.PI_USER_DATA_DIR), 'PI_USER_DATA_DIR 必须是绝对路径')
+  assert.equal(path.basename(env.PI_USER_DATA_DIR), '.maafw-live', '指向本工具的用户目录')
+  assert.equal(env.PI_CLIENT_MAAFW_VERSION, maaNodeVersion(), 'PI_CLIENT_MAAFW_VERSION 报实际加载的 maa-node 版本')
+  assert.match(env.PI_CLIENT_MAAFW_VERSION, /^6\./, '本仓依赖 6.x 绑定')
   assert.ok(!JSON.stringify(env).includes('\n'), 'PI_CONTROLLER / PI_RESOURCE 必须是单行紧凑 JSON')
 })
 

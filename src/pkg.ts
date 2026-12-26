@@ -29,8 +29,8 @@ let maaNodeCached: string | null = null
 /**
  * 运行中**实际加载**的 maa-node 版本（PI_CLIENT_MAAFW_VERSION）。
  *
- * 为什么不用 package.json 的声明值：那里写的是范围（^5.14.2），而 agent 侧拿这个变量是要判协议
- * 兼容的——报范围等于没报。maa-node 不导出 `version`，也不保证导出 package.json，
+ * 为什么不用 package.json 的声明值：那里是安装约束（现在虽锁精确版，将来也可能写成范围），
+ * 而 agent 侧拿这个变量是要判协议兼容的——报声明值不等于实际加载的那份。maa-node 不导出 `version`，也不保证导出 package.json，
  * 所以从入口向上找包根。拿不到返回空串（调用方据此不注入，而不是编一个）。
  */
 export function maaNodeVersion(): string {

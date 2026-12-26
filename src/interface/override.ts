@@ -63,8 +63,6 @@ export function appendOverride(
   for (const layer of list) if (layer && typeof layer === 'object' && Object.keys(layer).length) layers.push(layer)
 }
 
-const PLACEHOLDER = /\{([^{}]+)\}/g
-
 /**
  * 按 `pipeline_type` 转型。枚举只有 `string` / `int` / `bool`（没有 float）。
  *
@@ -214,10 +212,12 @@ export function computePipelineOverride(input: OverrideInput): OverrideResult {
     }
     const walk = (n: unknown): unknown => {
       if (typeof n === 'string') {
-        const whole = /^\{([^{}]+)\}$/.exec(n)
-        if (whole) return one(whole[1])
-        return n.replace(PLACEHOLDER, (_m, name: string) => {
-          const v = one(name)
+        /* hotkey 的规范写法是 `{名称}.primary`（后缀在花括号外）；旧写法 `{名称.primary}`
+         * 在过渡期仍兼容（PI v2.12.1）。两者都落到 tokens 的同一个键上。 */
+        const whole = /^\{([^{}]+)\}(?:\.(primary|modifier1|modifier2))?$/.exec(n)
+        if (whole) return one(whole[2] ? whole[1] + '.' + whole[2] : whole[1])
+        return n.replace(/\{([^{}]+)\}(?:\.(primary|modifier1|modifier2))?/g, (_m, name: string, suffix?: string) => {
+          const v = one(suffix ? name + '.' + suffix : name)
           return v === undefined ? '' : String(v)
         })
       }

@@ -35,13 +35,22 @@ test('组合键拆分：末段是主键，其余是修饰键；空白与空段�
   assert.deepEqual(splitHotkeyCombo(''), { primary: '', modifiers: [] })
 })
 
-test('四个占位符的取值：单键时修饰键补 0（"没按修饰键"是合法状态）', () => {
+test('四个占位符的取值：单键只给主键，缺失的修饰键不补 0（PI v2.12.1 引用即报错）', () => {
   const t = hotkeyTableFor('Win32')
   const single = resolveHotkeyTokens('热键', 'E', t)
-  assert.deepEqual(single.tokens, { 热键: 0x45, '热键.primary': 0x45, '热键.modifier1': 0, '热键.modifier2': 0 })
+  assert.deepEqual(single.tokens, { 热键: 0x45, '热键.primary': 0x45 })
 
   const combo = resolveHotkeyTokens('热键', 'Ctrl+Shift+A', t)
   assert.deepEqual(combo.tokens, { 热键: 0x41, '热键.primary': 0x41, '热键.modifier1': 0x11, '热键.modifier2': 0x10 })
+
+  const oneMod = resolveHotkeyTokens('热键', 'Ctrl+A', t)
+  assert.deepEqual(oneMod.tokens, { 热键: 0x41, '热键.primary': 0x41, '热键.modifier1': 0x11 },
+    '只有一个修饰键时 modifier2 没有取值')
+})
+
+test('修饰键超过 2 个是错，不静默丢第三个', () => {
+  const t = hotkeyTableFor('Win32')
+  assert.match(resolveHotkeyTokens('h', 'Ctrl+Alt+Shift+A', t).error ?? '', /超过 2 个/)
 })
 
 test('未知按键是错，不是 0：主键或修饰键查不到都报错', () => {

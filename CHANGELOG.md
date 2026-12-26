@@ -22,6 +22,14 @@ maafw-live 的重要更改记录。格式参考 [Keep a Changelog](https://keepa
 
 ### 变更
 
+- **运行时升级到 MaaFramework 6.1 RC1（`@maaxyz/maa-node` 6.1.0-rc.1）**：按 6.x 的通知与停止语义适配——
+  节点记录只认 `Node.{PipelineNode,RecognitionNode,ActionNode}.*` 生命周期，`Node.NextList.*` 新增的
+  `node_id` 不再被误当节点、候选只在 `Starting` 收一次；外部停止的节点记 `cancelled`，不再残留 `running`。
+  agent 子进程环境变量补 `PI_USER_DATA_DIR`（`~/.maafw-live` 的绝对路径），`PI_INTERFACE_VERSION`
+  升到 `v2.11.0`；hotkey 模板同时接受 PI v2.12.1 的 `{名称}.primary` 写法（旧 `{名称.primary}`
+  兼容），单键引用缺失的修饰键改为整条覆盖放弃并告警，不再补 0。**兼容性**：MaaAgent 握手协议为 v9，
+  agent 子进程须使用 MaaFramework 6.x（5.x agent 握手被拒并报 `AGENT_VERSION_MISMATCH`）；
+  项目 pin 仍是 5.x 时 `env` 会如实告警。
 - **会话停止覆盖 host 准备与 daemon 执行**：`run` 准备阶段的 `stop` 按本次 `runId` 生效，成功回复后不再
   `post_task`（回执 `stopped:true`）。命名会话的独占请求进入时分配 host 取消身份，`stop` 同时覆盖
   host 的 `ensureSession`（连接 / 项目扫描 / pretask）与 daemon 执行：连接返回后同一条 `run` 不再提交；

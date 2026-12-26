@@ -416,7 +416,7 @@ export function prepareProjectRun(input: ProjectRunInput): ProjectRunPrep {
       agents.map((a) => [a.exec, ...a.args].join(' ')).join(' ; ') +
       '），run 时自动 spawn 并桥接' +
       (injected.length ? '（注入 ' + injected.join(' / ') + '）' : '') +
-      '——注意 maa-node 与 agent 侧 maa 库须同版本（协议握手要求）')
+      '——注意 agent 侧 maa 库须同为 MaaFW 6.x（MaaAgent 协议 v9；5.x 会被握手拒绝）')
   }
 
   /* 分层 override：四级链已按层序排好（task 基底 + 各 option 层），用户 --override

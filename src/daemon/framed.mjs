@@ -1715,6 +1715,21 @@ async function shotWhileStuck(source) {
   return shot ?? { ok: false, error: '任务的动作还没结束，截图没有返回' }
 }
 
+/* 6.x 给 Node.NextList.* 也带上了 node_id；不能再按"有 node_id 就是节点生命周期"归类，
+ * 否则每次候选公告都会改写父节点状态、并把 NextList 从 nextCandidates 的提取里挤掉。
+ * 只有 PipelineNode / RecognitionNode / ActionNode 的四种终态才是节点记录的事件。 */
+const NODE_LIFECYCLE_RE = /^(?:Node\.)?(?:PipelineNode|RecognitionNode|ActionNode)\.(Starting|Succeeded|Failed|Cancelled)$/
+const NEXT_LIST_STARTING_RE = /^(?:Node\.)?NextList\.Starting$/
+
+export function nodeLifecycleOf(msg) {
+  const m = NODE_LIFECYCLE_RE.exec(String(msg ?? ''))
+  return m ? m[1] : null
+}
+
+export function isNextListStarting(msg) {
+  return NEXT_LIST_STARTING_RE.test(String(msg ?? ''))
+}
+
 async function cmdRun(args) {
   if (!S.ctrl) return { ok: false, error: '未连接设备（先 maa_connect）' }
   const resDirs = Array.isArray(args.resourceDirs) && args.resourceDirs.length
@@ -1844,7 +1859,8 @@ async function cmdRun(args) {
     if (process.env.MAAFW_NOTIFY_DUMP) {
       try { fs.appendFileSync(process.env.MAAFW_NOTIFY_DUMP, JSON.stringify(m) + '\n') } catch (e) { /* 诊断失败不影响运行 */ }
     }
-    if (m.node_id !== undefined && m.node_id !== null) {
+    const lifecycle = nodeLifecycleOf(m.msg)
+    if (lifecycle !== null && m.node_id !== undefined && m.node_id !== null) {
       /* 节点名的权威来源：框架在 `PipelineNode.*` 的**顶层 name 上填的是任务入口名**
        * （实测：`ProbeA --next--> ProbeB` 两条记录顶层都叫 ProbeA），而内嵌
        * `node_details.name` / `action_details.name` / `reco_details.name` 与同轮的
@@ -1876,15 +1892,18 @@ async function cmdRun(args) {
       /* node-ok/fail 锚点：读控制器缓存图（不发新截图任务，规避并发崩溃，见 anchorFromCacheDedup）；
        * 按节点留帧带去重——与上一张已留帧相同就跳过（画面没变重复留只是浪费锚区与字节），
        * 并把留下的 seq 记进节点（record.nodes[].frameSeq），消费方知道"这一节点留的是哪帧"。 */
-      if (/Starting$/.test(m.msg)) { n.status = 'running'; n.start = t }
-      else if (/Succeeded$/.test(m.msg)) {
+      if (lifecycle === 'Starting') { n.status = 'running'; n.start = t }
+      else if (lifecycle === 'Succeeded') {
         n.status = 'ok'; n.end = t
         const r = anchorFromCacheDedup('node-ok', lastNodeHash)
         if (r.seq !== null) { n.frameSeq = r.seq; lastNodeHash = r.hash }
       }
-      else if (/Failed$/.test(m.msg)) {
-        n.status = 'fail'; n.end = t
-        const r = anchorFromCacheDedup('node-fail', lastNodeHash)
+      else if (lifecycle === 'Failed' || lifecycle === 'Cancelled') {
+        /* 6.x 外部停止上报 Node.*.Cancelled（status 6000），与 Failed 分开记：
+         * 被停下的节点不是失败，也不能一直留在 running。 */
+        const cancelled = lifecycle === 'Cancelled'
+        n.status = cancelled ? 'cancelled' : 'fail'; n.end = t
+        const r = anchorFromCacheDedup(cancelled ? 'node-cancel' : 'node-fail', lastNodeHash)
         if (r.seq !== null) { n.frameSeq = r.seq; lastNodeHash = r.hash }
       }
       else if (n.msgs.length < 6) n.msgs.push(m.msg)
@@ -1900,7 +1919,9 @@ async function cmdRun(args) {
        * 不做"挂给哪个节点"的归属猜测——公告的到达时机在新节点记录创建之后，挂给最近记录会把
        * "上一个节点的出口"算到下个节点头上。任务级序列 + 权威节点名，足以还原"轮询了哪些出口、最后走了哪个"。
        * 上限 50 条（JumpBack 长列表会刷很多次），超出只累加计数，避免记录被候选公告撑爆。 */
-      if (!/Succeeded$/.test(m.msg) && Array.isArray(m.list)) {
+      /* 只取 Starting：6.x 起 Starting/Succeeded/Failed/Cancelled 都带同一个 list，
+       * 全收会把同一轮候选重复记三遍（此前只有 Starting/Succeeded 两种，排除 Succeeded 即可）。 */
+      if (isNextListStarting(m.msg) && Array.isArray(m.list)) {
         for (const c of m.list) {
           if (!c || !c.name) continue
           nextCandidateCount++
@@ -3916,4 +3937,5 @@ export const __test = {
   pickRecoBox, pickActionBox, anchorFromCacheDedup, checkExpect, blockHash, hashStr,
   setupAgents, cleanupAgents, releaseUnadoptedRunResource, buildLinuxConfig, recoChildBudget, recoChildBudgetFromArgs, recoSpawnTimeoutMs,
   cmdRun, cmdRunStop, cmdInput, cmdScreencap, handlers, pushFrame,
+  buildResource, nodeLifecycleOf, isNextListStarting,
 }
